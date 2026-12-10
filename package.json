@@ -1,0 +1,16 @@
+{
+  "name": "openher",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -n gw,mock,web -c cyan,magenta,green \"pnpm --filter @openher/gateway dev\" \"pnpm --filter @openher/mock-avatar dev\" \"pnpm --filter @openher/web dev\"",
+    "dev:5090": "concurrently -n gw,web -c cyan,green \"pnpm --filter @openher/gateway dev\" \"pnpm --filter @openher/web dev\"",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.2"
+  }
+}
