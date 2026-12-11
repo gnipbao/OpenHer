@@ -25,10 +25,50 @@ import {
   type WakePolicyType,
 } from "@openher/protocol";
 import { AudioEngine, type AudioClockState } from "./audio/audioEngine";
+import { ViduPcmMonitor } from "./audio/viduPcmMonitor";
 import { AvatarStageRenderer, type IdleDisplayMode, type StageVisualState } from "./video/avatarStage";
 import { VideoStreamCapture, type NegotiatedVideoConfig } from "./video/videoCapture";
+import { LocalRtmpPublisher, type LocalRtmpStatus } from "./video/localRtmpPublisher";
+
+function getUrlBroadcastParams(): {
+  broadcast: boolean;
+  initialMode: AppMode;
+  showHud: boolean;
+  showAiLabel: boolean;
+  fit: "9x16" | "fill";
+} {
+  if (typeof window === "undefined") {
+    return { broadcast: false, initialMode: "1v1", showHud: true, showAiLabel: false, fit: "9x16" };
+  }
+  const sp = new URLSearchParams(window.location.search);
+  const isStagePath = window.location.pathname === "/stage" || window.location.pathname.startsWith("/stage/");
+  const broadcast = isStagePath || sp.get("broadcast") === "1" || sp.get("stage") === "1" || sp.get("present") === "1";
+  const initialMode: AppMode = sp.get("mode") === "live" || broadcast ? "live" : "1v1";
+  const showHud = broadcast ? sp.get("hud") === "1" : true;
+  const showAiLabel = broadcast ? sp.get("aiLabel") !== "0" : sp.get("aiLabel") === "1";
+  const fit: "9x16" | "fill" = sp.get("fit") === "fill" ? "fill" : "9x16";
+  return { broadcast, initialMode, showHud, showAiLabel, fit };
+}
+
+function combineRtmpServerAndKey(serverOrFull: string, streamKey: string): string {
+  const base = serverOrFull.trim();
+  const key = streamKey.trim();
+  if (!/^rtmps?:\/\//i.test(base)) return "";
+  if (!key) return base;
+  return `${base.replace(/\/+$/, "")}/${key.replace(/^\/+/, "")}`;
+}
 
 const PREF_1V1_RENDER_MODE_KEY = "openher_1v1_render_mode";
+const PREF_AUDIO_OUTPUT_KEY = "openher_audio_output_device";
+
+function loadSavedAudioOutputId(): string {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      return window.localStorage.getItem(PREF_AUDIO_OUTPUT_KEY) || "";
+    }
+  } catch {}
+  return "";
+}
 
 function loadSaved1v1RenderMode(): "avatar" | "voice" {
   try {
@@ -372,26 +412,44 @@ const DEFAULT_VOICE_PRESETS: VoiceOption[] = [
 
 export default function App() {
   const initial1v1Mode = loadSaved1v1RenderMode();
+  const urlOptsRef = useRef(getUrlBroadcastParams());
+  const initialAppMode = urlOptsRef.current.initialMode;
+  const initialRenderMode = initialAppMode === "live" ? "voice" : initial1v1Mode;
+  const companionWindow = useRef(
+    initialAppMode === "live" &&
+      !urlOptsRef.current.broadcast &&
+      new URLSearchParams(window.location.search).get("present") === "1",
+  ).current;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const viduVideoRef = useRef<HTMLVideoElement | null>(null);
   const pipVideoRef = useRef<HTMLVideoElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const audioRef = useRef<AudioEngine | null>(null);
+  const viduPcmMonitorRef = useRef<ViduPcmMonitor | null>(null);
+  const viduPcmRequestedRef = useRef(false);
+  const connectInFlightRef = useRef(false);
+  const [viduPcmMonitorEnabled, setViduPcmMonitorEnabled] = useState(false);
+  const [viduPcmDelayMs, setViduPcmDelayMs] = useState(500);
+  const closeViduPcmMonitor = () => {
+    viduPcmMonitorRef.current?.close();
+    viduPcmMonitorRef.current = null;
+  };
   const stageRef = useRef<AvatarStageRenderer | null>(null);
   const viduRtcRef = useRef<{
-    join: (rtc: any, videoEl: HTMLVideoElement) => Promise<void>;
+    join: (rtc: any, videoEl: HTMLVideoElement, allowRemoteAudio?: boolean) => Promise<void>;
     leave: () => Promise<void>;
     unmuteAndPlay: () => void;
     resubscribe?: () => void;
     primeFromUserGesture?: (videoEl: HTMLVideoElement) => void;
+    setOutputDevice?: (deviceId: string) => Promise<{ ok: boolean; appliedCount: number }>;
   } | null>(null);
   const screenCapRef = useRef<VideoStreamCapture | null>(null);
   const cameraCapRef = useRef<VideoStreamCapture | null>(null);
   const videoConfigRef = useRef<NegotiatedVideoConfig | null>(null);
   const mossStateRef = useRef<"idle" | "connecting" | "ready" | "closing" | "error">("idle");
   const hasViduKeyRef = useRef(false);
-  const appModeRef = useRef<AppMode>("1v1");
-  const renderModeRef = useRef<RenderMode>(initial1v1Mode);
+  const appModeRef = useRef<AppMode>(initialAppMode);
+  const renderModeRef = useRef<RenderMode>(initialRenderMode);
   const saved1v1ModeRef = useRef<"avatar" | "voice">(initial1v1Mode);
   const avatarSwitchEpochRef = useRef(0);
   const aiPlayingRef = useRef(false);
@@ -514,11 +572,32 @@ export default function App() {
   const videoSeqCounterRef = useRef(0);
   const prevAvatarConnectedRef = useRef<boolean | null>(null);
 
+  const [presenting, setPresenting] = useState(urlOptsRef.current.broadcast || companionWindow);
+  const [broadcastFit, setBroadcastFit] = useState<"9x16" | "fill">(urlOptsRef.current.fit);
+  const [broadcastShowHudState, setBroadcastShowHudState] = useState(urlOptsRef.current.showHud);
+  const broadcastMode = presenting;
+  const broadcastShowHud = presenting ? broadcastShowHudState : true;
+
+  useEffect(() => {
+    if (!presenting) return;
+    const restoreControls = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) {
+        setPresenting(false);
+        setCleanMode(false);
+      }
+    };
+    window.addEventListener("keydown", restoreControls);
+    return () => window.removeEventListener("keydown", restoreControls);
+  }, [presenting]);
+
   // UI & Dual-Mode state (个人 1v1 vs 直播间)
-  const [appMode, setAppMode] = useState<AppMode>("1v1");
+  const [appMode, setAppMode] = useState<AppMode>(initialAppMode);
   const [localDuckEnabled, setLocalDuckEnabled] = useState(true);
   const [cleanMode, setCleanMode] = useState(false);
-  const [activeTab, setActiveTab] = useState<"runtime" | "live" | "persona">("runtime");
+  const [showDouyinAiBadge, setShowDouyinAiBadge] = useState(urlOptsRef.current.showAiLabel);
+  const [activeTab, setActiveTab] = useState<"runtime" | "live" | "persona">(
+    urlOptsRef.current.initialMode === "live" ? "live" : "runtime"
+  );
 
   // Connection & status state
   const [gwConnected, setGwConnected] = useState(false);
@@ -530,6 +609,30 @@ export default function App() {
   const [viduModel, setViduModel] = useState<ViduModel>("vidu-s2");
   const [viduResolution, setViduResolution] = useState<ViduResolution>("720p");
   const [viduRtmpUrl, setViduRtmpUrl] = useState("");
+  const [viduRtmpKey, setViduRtmpKey] = useState("");
+  const [rtmpPushEngine, setRtmpPushEngine] = useState<"vidu" | "local">("vidu");
+  const [rtmpUseEnv, setRtmpUseEnv] = useState(false);
+  const [rtmpEnvInfo, setRtmpEnvInfo] = useState<{
+    hasEnvRtmp: boolean;
+    maskedEnvUrl: string;
+    ffmpegAvailable: boolean;
+    preferredEncoder: string;
+  }>({ hasEnvRtmp: false, maskedEnvUrl: "", ffmpegAvailable: false, preferredEncoder: "" });
+  const [localRtmpStatus, setLocalRtmpStatus] = useState<LocalRtmpStatus>({
+    phase: "idle",
+    uptimeSec: 0,
+    bytesIn: 0,
+  });
+  const [rtmpProbeState, setRtmpProbeState] = useState<{
+    busy: boolean;
+    ok?: boolean;
+    message?: string;
+  }>({ busy: false });
+  const localRtmpRef = useRef<LocalRtmpPublisher | null>(null);
+  const [audioOutputDevices, setAudioOutputDevices] = useState<Array<{ deviceId: string; label: string }>>([]);
+  const [selectedAudioOutputId, setSelectedAudioOutputId] = useState<string>(loadSavedAudioOutputId);
+  const selectedAudioOutputIdRef = useRef<string>(selectedAudioOutputId);
+  const [audioOutputStatus, setAudioOutputStatus] = useState<string>("");
   const [viduActionInput, setViduActionInput] = useState("");
   const [viduCredits, setViduCredits] = useState<ViduCreditsSummary | null>(null);
   const [viduCloudAvatars, setViduCloudAvatars] = useState<
@@ -583,7 +686,8 @@ export default function App() {
   const [lastInputOutcome, setLastInputOutcome] = useState<"" | "response" | "no_response">("");
   const [userSpeaking, setUserSpeaking] = useState(false);
   const [aiPlaying, setAiPlaying] = useState(false);
-  const [micMuted, setMicMuted] = useState(false);
+  const [micMuted, setMicMuted] = useState(companionWindow);
+  const openingMicRef = useRef(false);
   const [micRms, setMicRms] = useState(0);
   const [screenActive, setScreenActive] = useState(false);
   const [cameraActive, setCameraActive] = useState(false);
@@ -628,7 +732,7 @@ export default function App() {
   const [copiedWebhook, setCopiedWebhook] = useState(false);
 
   // Render & Avatar state (1V1 defaults to private GPU avatar and persists user's 1V1 preference; Live enters free voice rehearsal)
-  const [renderMode, setRenderMode] = useState<RenderMode>(initial1v1Mode);
+  const [renderMode, setRenderMode] = useState<RenderMode>(initialRenderMode);
   const [idleMode, setIdleMode] = useState<IdleDisplayMode>("seamless");
   const [hasPasteBox, setHasPasteBox] = useState(false);
   const [speakingVideoVisible, setSpeakingVideoVisible] = useState(false);
@@ -1321,7 +1425,12 @@ export default function App() {
         if (ev.data instanceof ArrayBuffer) {
           const buf = new Uint8Array(ev.data);
           const tag = buf[0];
-          if (BIN_TAG.DIRECT_AUDIO_CHUNK !== undefined && tag === BIN_TAG.DIRECT_AUDIO_CHUNK) {
+          if (tag === BIN_TAG.VIDU_MONITOR_PCM) {
+            viduPcmMonitorRef.current?.receive(buf);
+            return;
+          }
+          if (tag === BIN_TAG.DIRECT_AUDIO_CHUNK) {
+            if (viduPcmRequestedRef.current) return;
             const { meta, pcm } = decodeDirectAudioPacket(buf);
             if (cancelledRunsRef.current.has(meta.runId)) return;
             const epoch = globalInterruptEpochRef.current;
@@ -1553,12 +1662,14 @@ export default function App() {
             setViduActions(msg.state);
             break;
 
-          case "vidu.rtc":
+          case "vidu.rtc": {
+            const monitorOnly = viduPcmRequestedRef.current;
             viduLifecycleRef.current = { createdTs: viduLifecycleRef.current.createdTs, rtcReceivedTs: Date.now() };
             if (viduVideoRef.current) {
               const videoEl = viduVideoRef.current;
               import("./video/viduRtc")
                 .then(async ({ ViduRtcPlayer }) => {
+                  if (monitorOnly && !viduPcmMonitorRef.current) return;
                   if (!viduRtcRef.current) {
                     viduRtcRef.current = new ViduRtcPlayer({
                       onLog: (lvl, m) => pushLog(lvl, "vidu", m),
@@ -1603,13 +1714,17 @@ export default function App() {
                       },
                     });
                   }
-                  await viduRtcRef.current.join(msg.rtc, videoEl);
+                  if (selectedAudioOutputIdRef.current) {
+                    await viduRtcRef.current.setOutputDevice?.(selectedAudioOutputIdRef.current);
+                  }
+                  await viduRtcRef.current.join(msg.rtc, videoEl, !monitorOnly);
                 })
                 .catch((err) => {
                   pushLog("error", "vidu", `加入微度 RTC 失败: ${String(err)}`);
                 });
             }
             break;
+          }
 
           case "avatar.status": {
             const prevConn = prevAvatarConnectedRef.current;
@@ -1636,6 +1751,7 @@ export default function App() {
           }
 
           case "moss.status": {
+            if (msg.state === "error") closeViduPcmMonitor();
             const prevState = mossStateRef.current;
             mossStateRef.current = msg.state;
             setMossState(msg.state);
@@ -1971,7 +2087,30 @@ export default function App() {
             break;
           }
 
+          case "stage.control": {
+            const st = msg.state;
+            if (st.fit === "9x16" || st.fit === "fill") setBroadcastFit(st.fit);
+            if (typeof st.showAiLabel === "boolean") setShowDouyinAiBadge(st.showAiLabel);
+            if (typeof st.showHud === "boolean") setBroadcastShowHudState(st.showHud);
+            if (typeof st.presenting === "boolean") {
+              setPresenting(st.presenting);
+              if (!st.presenting) setCleanMode(false);
+            }
+            if (st.lastCommand === "resubscribe") {
+              viduRtcRef.current?.resubscribe?.();
+              pushLog("info", "web", "🎛 导播后台触发：重新拉取微度实时画面");
+            } else if (st.lastCommand === "hangup") {
+              sendControl({ type: "session.stop" });
+              audioRef.current?.stopMic?.();
+              audioRef.current?.clearPlayback?.();
+              viduRtcRef.current?.leave?.().catch(() => {});
+              pushLog("warn", "web", "🎛 导播后台触发：远程安全下播");
+            }
+            break;
+          }
+
           case "session.closed":
+            closeViduPcmMonitor();
             if (msg.usage) setUsage(msg.usage);
             mossStateRef.current = "idle";
             setMossState("idle");
@@ -2014,6 +2153,7 @@ export default function App() {
       };
 
       ws.onclose = () => {
+        closeViduPcmMonitor();
         const wasActive = mossStateRef.current !== "idle";
         setGwConnected(false);
         // Critical P0 fix (Case H): immediately clear ready state, stop mic/screen/camera,
@@ -2066,6 +2206,7 @@ export default function App() {
 
     return () => {
       disposed = true;
+      closeViduPcmMonitor();
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (giftToastTimerRef.current !== null && typeof clearTimeout === "function") {
         clearTimeout(giftToastTimerRef.current);
@@ -2078,6 +2219,7 @@ export default function App() {
         demoSequenceTimersRef.current = [];
       }
       ws?.close();
+      void localRtmpRef.current?.stop();
       stopAllVideo();
       viduRtcRef.current?.leave?.().catch(() => {});
       audio.dispose();
@@ -2100,6 +2242,8 @@ export default function App() {
   };
 
   const handleConnect = async (overrideRenderMode?: RenderMode) => {
+    if (connectInFlightRef.current) return;
+    connectInFlightRef.current = true;
     try {
       setUsage(null);
       setUserSubtitle("");
@@ -2109,6 +2253,9 @@ export default function App() {
       const requestedMode = overrideRenderMode ?? renderModeRef.current;
       const effectiveRenderMode: RenderMode =
         appModeRef.current === "1v1" && requestedMode === "vidu" ? "avatar" : requestedMode;
+      closeViduPcmMonitor();
+      const useViduPcmMonitor = companionWindow && effectiveRenderMode === "vidu" && viduPcmMonitorEnabled;
+      viduPcmRequestedRef.current = useViduPcmMonitor;
       const effectiveLeadMs =
         effectiveRenderMode === "vidu" || effectiveRenderMode === "avatar" ? 4000 : 1500;
       const startConfig: PersonaConfig =
@@ -2123,6 +2270,23 @@ export default function App() {
         if (!hasViduKey) {
           pushLog("error", "web", "未配置 VIDU_API_KEY，无法使用微度实时渲染");
           return;
+        }
+        if (useViduPcmMonitor) {
+          const deviceId = selectedAudioOutputIdRef.current;
+          try {
+            const monitor = await ViduPcmMonitor.open(deviceId, viduPcmDelayMs, () => {
+              setAudioOutputStatus("✕ 输出设备发生变化，PCM 已静音。重新选择声卡后再启动。");
+            });
+            if (deviceId !== selectedAudioOutputIdRef.current || wsRef.current?.readyState !== WebSocket.OPEN) {
+              monitor.close();
+              throw new Error("选择的声卡或本地连接已变化");
+            }
+            viduPcmMonitorRef.current = monitor;
+            setAudioOutputStatus("✓ 已验证定向 PCM 输出，微度 RTC 仅订阅画面");
+          } catch (err) {
+            setAudioOutputStatus(`✕ 未启动 PCM：${String(err)}`);
+            return;
+          }
         }
         // Synchronously unlock <video> audio autoplay INSIDE the user click gesture (zero click-to-unmute banner!)
         primeViduVideoElementOnClick(viduVideoRef.current);
@@ -2158,9 +2322,23 @@ export default function App() {
           `✓ 启动 1V1 实时数字人视频通话 (${avatarServer.gpu} · 角色 ${avatarServer.boundAvatarId || selectedAvatar})`
         );
       }
-      await audioRef.current?.startMic();
-      setMicMuted(false);
-      const rtmpList = viduRtmpUrl.trim().startsWith("rtmp://") ? [viduRtmpUrl.trim()] : undefined;
+      if (companionWindow) {
+        audioRef.current?.stopMic();
+        await audioRef.current?.ensurePlayer();
+        setMicMuted(true);
+      } else {
+        await audioRef.current?.startMic();
+        setMicMuted(false);
+      }
+      const composedRtmp = combineRtmpServerAndKey(viduRtmpUrl, viduRtmpKey);
+      const rtmpList =
+        rtmpPushEngine === "vidu"
+          ? rtmpUseEnv && rtmpEnvInfo.hasEnvRtmp
+            ? ["__ENV__"]
+            : composedRtmp
+            ? [composedRtmp]
+            : undefined
+          : undefined;
       sendControl({
         type: "session.start",
         appMode: appModeRef.current,
@@ -2169,6 +2347,7 @@ export default function App() {
         avatarId: selectedAvatar,
         enableVideo: true,
         customAvatarBase64: customAvatarB64Ref.current,
+        viduPcmMonitor: useViduPcmMonitor || undefined,
         viduConfig:
           effectiveRenderMode === "vidu"
             ? {
@@ -2180,9 +2359,13 @@ export default function App() {
               }
             : undefined,
       });
+      if (companionWindow) sendControl({ type: "mic.state", enabled: false });
     } catch (err) {
+      closeViduPcmMonitor();
       audioRef.current?.stopMic?.();
       pushLog("error", "web", `麦克风启动失败: ${String(err)}`);
+    } finally {
+      connectInFlightRef.current = false;
     }
   };
 
@@ -2230,6 +2413,7 @@ export default function App() {
   };
 
   const handleHangup = () => {
+    closeViduPcmMonitor();
     if (typeof clearTimeout === "function") {
       for (const t of demoSequenceTimersRef.current) clearTimeout(t);
       demoSequenceTimersRef.current = [];
@@ -2330,6 +2514,7 @@ export default function App() {
   };
 
   const handleViduInterrupt = () => {
+    viduPcmMonitorRef.current?.interrupt();
     sendControl({ type: "vidu.interrupt" });
   };
 
@@ -2373,7 +2558,34 @@ export default function App() {
     }
   };
 
-  const handleToggleMic = () => {
+  const handleToggleMic = async () => {
+    if (companionWindow) {
+      if (openingMicRef.current) return;
+      if (!micMuted) {
+        audioRef.current?.stopMic();
+        setMicMuted(true);
+        sendControl({ type: "mic.state", enabled: false });
+        return;
+      }
+      const audio = audioRef.current;
+      if (!audio || mossStateRef.current !== "ready") return;
+      openingMicRef.current = true;
+      try {
+        await audio.startMic();
+        if (audioRef.current !== audio || mossStateRef.current !== "ready") {
+          audio.stopMic();
+          return;
+        }
+        setMicMuted(false);
+        sendControl({ type: "mic.state", enabled: true });
+      } catch (err) {
+        audio.stopMic();
+        pushLog("error", "web", `麦克风启动失败: ${String(err)}`);
+      } finally {
+        openingMicRef.current = false;
+      }
+      return;
+    }
     const next = !micMuted;
     setMicMuted(next);
     audioRef.current?.setMicMuted(next);
@@ -2817,6 +3029,241 @@ export default function App() {
     viduStatus.phase === "stopping";
   const showViduVideo = renderMode === "vidu" && (viduStatus.phase === "live" || viduRtcState.firstFrameRendered);
   const viduVideoVisible = showViduVideo && viduRtcState.firstFrameRendered;
+  const refreshAudioOutputDevices = async (requestPermission = false) => {
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      if (requestPermission && navigator.mediaDevices.getUserMedia) {
+        const tmp = await navigator.mediaDevices.getUserMedia({ audio: true });
+        tmp.getTracks().forEach((t) => t.stop());
+      }
+      const all = await navigator.mediaDevices.enumerateDevices();
+      const outs = all
+        .filter((d) => d.kind === "audiooutput")
+        .map((d, idx) => ({
+          deviceId: d.deviceId,
+          label: d.label || (d.deviceId === "default" ? "系统默认输出" : `音频输出设备 ${idx + 1}`),
+        }));
+      setAudioOutputDevices(outs);
+
+      // Auto-select by URL param ?audioSink=BlackHole if specified
+      const sp = new URLSearchParams(window.location.search);
+      const hint = (sp.get("audioSink") || "").trim().toLowerCase();
+      if (hint) {
+        const matched = outs.find((o) => o.label.toLowerCase().includes(hint));
+        if (matched) {
+          void applyAudioOutputDevice(matched.deviceId, matched.label);
+        }
+      }
+    } catch (err) {
+      setAudioOutputStatus(`获取输出设备失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const applyAudioOutputDevice = async (deviceId: string, labelOverride?: string) => {
+    const cleanId = deviceId === "default" ? "" : deviceId;
+    const stoppedActiveMonitor = selectedAudioOutputIdRef.current !== cleanId && viduPcmMonitorRef.current !== null;
+    if (stoppedActiveMonitor) closeViduPcmMonitor();
+    selectedAudioOutputIdRef.current = cleanId;
+    setSelectedAudioOutputId(cleanId);
+    try {
+      window.localStorage?.setItem(PREF_AUDIO_OUTPUT_KEY, cleanId);
+    } catch {}
+    const label =
+      labelOverride ||
+      audioOutputDevices.find((d) => d.deviceId === deviceId)?.label ||
+      (cleanId ? cleanId.slice(0, 12) : "系统默认输出");
+
+    const results: string[] = [];
+    const aeRes = await audioRef.current?.setOutputDevice?.(cleanId);
+    if (aeRes && !aeRes.ok) {
+      setAudioOutputStatus(`✕ 切换失败：${aeRes.error || "浏览器不支持 setSinkId"}`);
+      pushLog("warn", "audio", `切换输出声卡失败：${aeRes.error || "unsupported"}`);
+      return;
+    }
+    if (viduRtcRef.current) {
+      await viduRtcRef.current.setOutputDevice?.(cleanId);
+      results.push("微度 RTC");
+    }
+    if (viduVideoRef.current) {
+      const anyV = viduVideoRef.current as HTMLVideoElement & { setSinkId?: (id: string) => Promise<void> };
+      if (typeof anyV.setSinkId === "function") {
+        await anyV.setSinkId(cleanId).catch(() => {});
+      }
+    }
+    const msg = stoppedActiveMonitor
+      ? "✕ 已更改声卡，PCM 已静音。重新开始当前会话后使用新声卡。"
+      : `✓ OpenHer 声音已定向输出至：${label}${results.length ? "（含微度原声 + 本地语音）" : ""}`;
+    setAudioOutputStatus(msg);
+    pushLog("info", "audio", msg);
+  };
+
+  const handleTestAudioOutput = async () => {
+    try {
+      await audioRef.current?.ensurePlayer?.();
+      await audioRef.current?.setOutputDevice?.(selectedAudioOutputId);
+      await audioRef.current?.playTestBeep?.(750);
+      const label =
+        audioOutputDevices.find((d) => (d.deviceId === "default" ? "" : d.deviceId) === selectedAudioOutputId)?.label ||
+        "系统默认输出";
+      setAudioOutputStatus(`🔔 已向「${label}」发送 0.75 秒和弦测试音，请观察直播伴侣音柱是否跳动`);
+    } catch (err) {
+      setAudioOutputStatus(`✕ 测试音播放失败：${String(err)}`);
+    }
+  };
+
+  useEffect(() => {
+    void refreshAudioOutputDevices(false);
+    if (selectedAudioOutputId) {
+      void audioRef.current?.setOutputDevice?.(selectedAudioOutputId);
+      void viduRtcRef.current?.setOutputDevice?.(selectedAudioOutputId);
+    }
+    const onDeviceChange = () => void refreshAudioOutputDevices(false);
+    navigator.mediaDevices?.addEventListener?.("devicechange", onDeviceChange);
+    return () => {
+      navigator.mediaDevices?.removeEventListener?.("devicechange", onDeviceChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    fetch("/api/rtmp/config")
+      .then((r) => r.json())
+      .then((d) => {
+        if (d?.ok) {
+          setRtmpEnvInfo({
+            hasEnvRtmp: Boolean(d.hasEnvRtmp),
+            maskedEnvUrl: String(d.maskedEnvUrl || ""),
+            ffmpegAvailable: Boolean(d.ffmpeg?.available),
+            preferredEncoder: String(d.ffmpeg?.preferredEncoder || ""),
+          });
+          if (d.hasEnvRtmp) {
+            setRtmpUseEnv(true);
+          }
+          if (d.relay) {
+            setLocalRtmpStatus(d.relay);
+          }
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleProbeRtmp = async () => {
+    setRtmpProbeState({ busy: true, message: "正在测试推流节点连通性..." });
+    try {
+      const res = await fetch("/api/rtmp/probe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          rtmpUseEnv && rtmpEnvInfo.hasEnvRtmp
+            ? { useEnv: true }
+            : { server: viduRtmpUrl.trim(), key: viduRtmpKey.trim() }
+        ),
+      });
+      const data = await res.json();
+      if (data.ok) {
+        const msg = `✓ 节点可达 (${data.protocol}://${data.host}:${data.port} · ${data.rttMs}ms)`;
+        setRtmpProbeState({ busy: false, ok: true, message: msg });
+        pushLog("info", "web", `RTMP 探测成功：${msg}`);
+      } else {
+        const msg = data.error || "推流地址不可达";
+        setRtmpProbeState({ busy: false, ok: false, message: `✕ ${msg}` });
+        pushLog("warn", "web", `RTMP 探测失败：${msg}`);
+      }
+    } catch (err) {
+      setRtmpProbeState({ busy: false, ok: false, message: `✕ 探测请求失败：${String(err)}` });
+    }
+  };
+
+  const handleToggleLocalRtmp = async () => {
+    if (localRtmpRef.current?.isRunning || localRtmpStatus.phase === "live" || localRtmpStatus.phase === "starting") {
+      await localRtmpRef.current?.stop();
+      await fetch("/api/rtmp/stop", { method: "POST" }).catch(() => {});
+      pushLog("info", "web", "已停止本机 FFmpeg RTMP 推流");
+      return;
+    }
+    const targetUrl = combineRtmpServerAndKey(viduRtmpUrl, viduRtmpKey);
+    if (!(rtmpUseEnv && rtmpEnvInfo.hasEnvRtmp) && !targetUrl) {
+      setRtmpProbeState({ busy: false, ok: false, message: "✕ 请先填入 rtmp:// 或 rtmps:// 推流地址" });
+      return;
+    }
+    if (!localRtmpRef.current) {
+      localRtmpRef.current = new LocalRtmpPublisher();
+    }
+    const proto = window.location.protocol === "https:" ? "wss" : "ws";
+    const wsUrl = `${proto}://${window.location.host}/ws/rtmp-relay`;
+    try {
+      await localRtmpRef.current.start({
+        wsUrl,
+        ...(rtmpUseEnv && rtmpEnvInfo.hasEnvRtmp
+          ? { useEnv: true }
+          : { server: viduRtmpUrl.trim(), key: viduRtmpKey.trim() }),
+        width: 720,
+        height: 1280,
+        fps: 30,
+        videoBitrateKbps: 3500,
+        audioBitrateKbps: 128,
+        showAiLabel: showDouyinAiBadge,
+        getVideoSource: () => {
+          const v = viduVideoRef.current;
+          if (v && v.videoWidth > 0 && v.readyState >= 2 && viduVideoVisible) {
+            return v;
+          }
+          return canvasRef.current;
+        },
+        getAudioStream: () => {
+          const v = viduVideoRef.current as (HTMLVideoElement & { captureStream?: () => MediaStream }) | null;
+          if (v && viduVideoVisible && typeof v.captureStream === "function") {
+            try {
+              const s = v.captureStream();
+              if (s.getAudioTracks().length > 0) return s;
+            } catch {}
+          }
+          return audioRef.current?.getBroadcastAudioStream?.() ?? null;
+        },
+        onStatus: (st) => {
+          setLocalRtmpStatus(st);
+        },
+      });
+      pushLog("info", "web", "📡 已启动本机 FFmpeg 9:16 RTMP 推流（720×1280 · 30fps）");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setLocalRtmpStatus({ phase: "error", uptimeSec: 0, bytesIn: 0, lastError: msg, message: msg });
+      pushLog("error", "web", `本机 FFmpeg 推流启动失败：${msg}`);
+    }
+  };
+
+  const handleCopyBroadcastUrl = () => {
+    const url = `${window.location.origin}/stage?fit=${broadcastFit}&hud=0&aiLabel=1&audioSink=BlackHole`;
+    navigator.clipboard?.writeText(url).catch(() => {});
+    pushLog("info", "web", `✓ 已复制纯净播控路由（支持与 /admin 联动）：${url}`);
+  };
+
+  const handleOpenStagePopup = () => {
+    const innerH = Math.min(920, Math.max(600, window.screen.availHeight - 140));
+    const innerW = Math.round((innerH * 9) / 16);
+    const chromeH = Math.max(28, window.outerHeight - window.innerHeight);
+    window.open(
+      `${window.location.origin}/companion-preview.html?source`,
+      "OpenHerCompanionPreview",
+      `popup=yes,resizable=yes,width=${innerW},height=${innerH + chromeH}`
+    );
+  };
+
+  const handleOpenAdminConsole = () => {
+    window.open(`${window.location.origin}/admin`, "OpenHerAdminConsole");
+  };
+
+  const handleCopyDouyinSnippet = async () => {
+    try {
+      const res = await fetch("/api/douyin/snippet");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const code = await res.text();
+      await navigator.clipboard?.writeText(code);
+      pushLog("info", "web", "✓ 已复制抖音弹幕控制台转发器 v2：请贴到自己登录的 live.douyin.com 页面 F12 -> Console");
+    } catch (err) {
+      pushLog("warn", "web", `复制抖音弹幕脚本失败：${String(err)}`);
+    }
+  };
+
   const viduWarmingUp =
     renderMode === "vidu" &&
     (viduStatus.phase === "creating" ||
@@ -2831,9 +3278,14 @@ export default function App() {
     `${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}`;
 
   return (
-    <div className={`layout ${cleanMode ? "clean-mode" : ""} mode-${appMode}`}>
+    <div
+      className={`layout ${cleanMode ? "clean-mode" : ""} ${broadcastMode ? "broadcast-mode" : ""} ${
+        presenting ? "presenting" : ""
+      } fit-${broadcastFit} mode-${appMode}`}
+    >
       {/* LEFT STAGE */}
       <main className="stage-col">
+        {!broadcastMode && (
         <div className="stage-topbar">
           <div className="brand">
             <span
@@ -2923,8 +3375,31 @@ export default function App() {
             <button className="icon-toggle" onClick={() => setCleanMode((v) => !v)}>
               {cleanMode ? "⚙ 展开控制台" : "⛶ 全屏沉浸"}
             </button>
+            {appMode === "live" && (
+              <>
+                <button
+                  className="icon-toggle"
+                  onClick={() => {
+                    setCleanMode(false);
+                    setShowDouyinAiBadge(true);
+                    setPresenting(true);
+                  }}
+                  title="保持当前直播会话进入纯净 9:16 输出。按 Esc 或鼠标移至右下角可随时返回控制台"
+                >
+                  📺 纯净输出
+                </button>
+                <button
+                  className="icon-toggle"
+                  onClick={handleOpenAdminConsole}
+                  title="在新标签页打开独立导播管理后台 (/admin)，不打断当前纯净画面即可远程发口播、控动作和切比例"
+                >
+                  🎛 导播后台
+                </button>
+              </>
+            )}
           </div>
         </div>
+        )}
 
         <div
           className={`viewport-wrap ${aiPlaying ? "ai-speaking" : ""} ${
@@ -3109,8 +3584,50 @@ export default function App() {
             </>
           )}
 
+          {/* ========== DOUYIN COMPLIANCE AI WATERMARK (for real Douyin LIVE / OBS / Broadcast mode) ========== */}
+          {appMode === "live" && showDouyinAiBadge && (
+            <div className="douyin-ai-compliance-badge" title="抖音直播规范要求：AI 虚拟人直播需显著声明 AI 合成内容">
+              AI 合成内容 · 虚拟数字人直播
+            </div>
+          )}
+
+          {/* Hover-reveal corner controls in Pure Broadcast Mode (invisible at rest so Douyin/OBS never captures UI!) */}
+          {broadcastMode && (
+            <div className="broadcast-hover-zone">
+              <div className="broadcast-hover-dock">
+                <button
+                  type="button"
+                  className="mini-btn"
+                  onClick={() => setBroadcastFit((f) => (f === "9x16" ? "fill" : "9x16"))}
+                  title="切换 9:16 标准抖音竖屏比例 / 铺满当前采集窗口（零黑边）"
+                >
+                  {broadcastFit === "9x16" ? "⛶ 铺满窗口" : "📱 9:16 竖屏"}
+                </button>
+                <button
+                  type="button"
+                  className="mini-btn"
+                  onClick={handleOpenAdminConsole}
+                  title="新标签页打开 /admin 导播后台，不断流控画面与发口播"
+                >
+                  🎛 导播后台
+                </button>
+                <button
+                  type="button"
+                  className="mini-btn primary"
+                  onClick={() => {
+                    setPresenting(false);
+                    setCleanMode(false);
+                  }}
+                  title="退出纯净输出并返回完整控制台（快捷键 Esc）"
+                >
+                  ⚙ 返回控制台 (Esc)
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* ========== DOUYIN / TIKTOK AUTHENTIC LIVE BROADCAST ROOM OVERLAYS ========== */}
-          {appMode === "live" && (
+          {appMode === "live" && broadcastShowHud && (
             <>
               {/* Top-Left Douyin Anchor Capsule */}
               <div className="douyin-top-bar">
@@ -3249,7 +3766,7 @@ export default function App() {
           </div>
 
           {/* SINGLE COMPACT BOTTOM-LEFT DOUYIN FEED (zero middle-of-screen overlaps!) */}
-          {showStageDanmaku && (stageGiftToast || stageEnterRibbon || danmakuList.length > 0) && (
+          {broadcastShowHud && showStageDanmaku && (stageGiftToast || stageEnterRibbon || danmakuList.length > 0) && (
             <div className="douyin-feed-column">
               {stageGiftToast && (
                 <div key={stageGiftToast.id} className={`stage-gift-toast ${stageGiftToast.kind}`}>
@@ -3706,16 +4223,6 @@ export default function App() {
                           </div>
                         )}
                       </div>
-                      <div className="field">
-                        <label>可选 RTMP 直播推流地址（留空仅本机舞台显示）</label>
-                        <input
-                          type="text"
-                          disabled={isViduLive}
-                          value={viduRtmpUrl}
-                          onChange={(e) => setViduRtmpUrl(e.target.value)}
-                          placeholder="rtmp://push.example.com/live/stream_key"
-                        />
-                      </div>
                     </div>
                   ) : (
                     <div className="gpu-banner mock">
@@ -3723,6 +4230,244 @@ export default function App() {
                       <span>可先测试弹幕、开场词、人设和讲题流程；正式开播时切回「✦ 微度 Vidu 直播」。</span>
                     </div>
                   )}
+
+                  <div className="douyin-rtmp-box">
+                    <div className="douyin-rtmp-head">
+                      <strong>🔊 直播伴侣声音定向输出（免切系统声卡 · 防提示音串入）</strong>
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        onClick={() => void refreshAudioOutputDevices(true)}
+                        title="刷新并读取本机所有声卡名称（含 BlackHole 2ch / 多输出设备）"
+                      >
+                        ↻ 刷新声卡
+                      </button>
+                    </div>
+                    <div className="field" style={{ marginBottom: 6 }}>
+                      <select
+                        value={selectedAudioOutputId || "default"}
+                        onChange={(e) => void applyAudioOutputDevice(e.target.value)}
+                      >
+                        <option value="default">系统默认输出（耳机 / 扬声器）</option>
+                        {audioOutputDevices
+                          .filter((d) => d.deviceId && d.deviceId !== "default")
+                          .map((d) => (
+                            <option key={d.deviceId} value={d.deviceId}>
+                              {d.label}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                    <div className="rtmp-actions-row" style={{ marginBottom: 6 }}>
+                      {(() => {
+                        const bh = audioOutputDevices.find((d) => /blackhole/i.test(d.label));
+                        const multi = audioOutputDevices.find((d) => /多输出|multi-output/i.test(d.label));
+                        return (
+                          <>
+                            {bh && (
+                              <button
+                                type="button"
+                                className={`mini-btn ${selectedAudioOutputId === bh.deviceId ? "primary" : ""}`}
+                                onClick={() => void applyAudioOutputDevice(bh.deviceId, bh.label)}
+                                title="仅把 OpenHer 主播声音定向送到 BlackHole 2ch，供抖音直播伴侣拾音"
+                              >
+                                ⚡ 一键输出到 {bh.label}
+                              </button>
+                            )}
+                            {multi && (
+                              <button
+                                type="button"
+                                className={`mini-btn ${selectedAudioOutputId === multi.deviceId ? "primary" : ""}`}
+                                onClick={() => void applyAudioOutputDevice(multi.deviceId, multi.label)}
+                                title="同时输出到耳机监听 + BlackHole 2ch 给直播伴侣"
+                              >
+                                🎧 输出到 {multi.label}
+                              </button>
+                            )}
+                          </>
+                        );
+                      })()}
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        onClick={() => void handleTestAudioOutput()}
+                        title="发送 0.75 秒和弦测试音到当前选中的输出设备（0 积分，用来看直播伴侣音柱是否跳动）"
+                      >
+                        🔔 测声卡 (0 积分)
+                      </button>
+                    </div>
+                    <div className="scene-desc" style={{ marginBottom: 8 }}>
+                      选 <strong>BlackHole 2ch</strong> 后，在抖音直播伴侣里把麦克风/音频输入选为{" "}
+                      <strong>BlackHole 2ch</strong> 即可（微信/系统通知不会串入）；若想自己同时监听，可在「音频 MIDI 设置」建一个含耳机+BlackHole 的「多输出设备」后在此直接选中。
+                    </div>
+                    {companionWindow && (
+                      <div className="field">
+                        <label>
+                          <input
+                            type="checkbox"
+                            checked={viduPcmMonitorEnabled}
+                            disabled={isViduLive || mossState === "connecting"}
+                            onChange={(e) => setViduPcmMonitorEnabled(e.currentTarget.checked)}
+                          />
+                          微度原声不可用时，定向播放发送给微度的语音
+                        </label>
+                        {viduPcmMonitorEnabled && (
+                          <label>
+                            语音起播延迟（毫秒）
+                            <input
+                              type="number"
+                              min={80}
+                              max={2000}
+                              step={10}
+                              value={viduPcmDelayMs}
+                              disabled={isViduLive || mossState === "connecting"}
+                              onChange={(e) => setViduPcmDelayMs(Number(e.currentTarget.value))}
+                            />
+                          </label>
+                        )}
+                      </div>
+                    )}
+                    {audioOutputStatus && (
+                      <div
+                        className={`rtmp-status-line ${audioOutputStatus.startsWith("✕") ? "err" : "ok"}`}
+                        style={{ marginBottom: 10 }}
+                      >
+                        {audioOutputStatus}
+                      </div>
+                    )}
+
+                    <div className="douyin-rtmp-head" style={{ paddingTop: 8, borderTop: "1px solid rgba(148,163,184,0.18)" }}>
+                      <strong>📡 真实抖音 / 第三方 RTMP 推流设置</strong>
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        <button
+                          type="button"
+                          className="mini-btn primary"
+                          onClick={() => void handleCopyDouyinSnippet()}
+                          title="复制 v2 抖音弹幕转发器，贴到自己登录的 live.douyin.com 页面 F12 Console，完整捕获所有观众弹幕与礼物"
+                        >
+                          💬 复制抖音弹幕转发 v2
+                        </button>
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          onClick={handleOpenStagePopup}
+                          title="弹出标准 9:16 比例独立窗口，方便抖音直播伴侣直接「窗口捕获」零黑边"
+                        >
+                          🪟 弹 9:16 伴侣窗
+                        </button>
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          onClick={handleCopyBroadcastUrl}
+                          title="复制独立纯净播控路由 /stage URL，支持与 /admin 导播后台联动"
+                        >
+                          📋 复制 /stage 源
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="seg-group" style={{ marginBottom: 8 }}>
+                      <button
+                        type="button"
+                        className={`seg-btn ${rtmpPushEngine === "vidu" ? "active" : ""}`}
+                        disabled={isViduLive || localRtmpStatus.phase === "live" || renderMode !== "vidu"}
+                        onClick={() => setRtmpPushEngine("vidu")}
+                        title="由微度云端服务器直接推流到抖音 RTMP，不占本机 CPU"
+                      >
+                        ☁ 微度云端直推
+                      </button>
+                      <button
+                        type="button"
+                        className={`seg-btn ${rtmpPushEngine === "local" ? "active" : ""}`}
+                        disabled={!rtmpEnvInfo.ffmpegAvailable}
+                        onClick={() => setRtmpPushEngine("local")}
+                        title="由本机 FFmpeg 合成 9:16 画面+AI标识后直推 RTMP（支持 4090 / 微度，随时启停）"
+                      >
+                        💻 本机 FFmpeg 直推{rtmpEnvInfo.preferredEncoder === "h264_videotoolbox" ? " (硬编)" : ""}
+                      </button>
+                    </div>
+
+                    {rtmpEnvInfo.hasEnvRtmp && (
+                      <label className="inline-check" style={{ marginBottom: 6 }}>
+                        <input
+                          type="checkbox"
+                          checked={rtmpUseEnv}
+                          disabled={isViduLive || localRtmpStatus.phase === "live"}
+                          onChange={(e) => setRtmpUseEnv(e.target.checked)}
+                        />
+                        <span>使用 `.env` 预设地址（{rtmpEnvInfo.maskedEnvUrl}）</span>
+                      </label>
+                    )}
+
+                    {!(rtmpUseEnv && rtmpEnvInfo.hasEnvRtmp) && (
+                      <>
+                        <div className="field" style={{ marginBottom: 6 }}>
+                          <label>推流服务器地址（可贴完整 URL，或仅贴服务器地址）</label>
+                          <input
+                            type="text"
+                            disabled={rtmpPushEngine === "vidu" ? isViduLive : localRtmpStatus.phase === "live"}
+                            value={viduRtmpUrl}
+                            onChange={(e) => setViduRtmpUrl(e.target.value)}
+                            placeholder="rtmp://push-rtmp-l11.douyincdn.com/stage/"
+                          />
+                        </div>
+                        <div className="field" style={{ marginBottom: 6 }}>
+                          <label>串流密钥 / Stream Key（抖音双栏格式直接粘贴，自动拼接防重斜杠）</label>
+                          <input
+                            type="password"
+                            disabled={rtmpPushEngine === "vidu" ? isViduLive : localRtmpStatus.phase === "live"}
+                            value={viduRtmpKey}
+                            onChange={(e) => setViduRtmpKey(e.target.value)}
+                            placeholder="stream-xxxx?expire=...&sign=...（完整 URL 时可留空）"
+                          />
+                        </div>
+                      </>
+                    )}
+
+                    <label className="inline-check" style={{ marginBottom: 8 }}>
+                      <input
+                        type="checkbox"
+                        checked={showDouyinAiBadge}
+                        onChange={(e) => setShowDouyinAiBadge(e.target.checked)}
+                      />
+                      <span>画面左上角叠加「AI 合成内容 · 虚拟数字人直播」抖音合规角标</span>
+                    </label>
+
+                    <div className="rtmp-actions-row">
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        disabled={rtmpProbeState.busy}
+                        onClick={() => void handleProbeRtmp()}
+                      >
+                        {rtmpProbeState.busy ? "探测中..." : "🔍 测连通 (0 积分)"}
+                      </button>
+                      {rtmpPushEngine === "local" && (
+                        <button
+                          type="button"
+                          className={`mini-btn ${localRtmpStatus.phase === "live" ? "danger" : "primary"}`}
+                          onClick={() => void handleToggleLocalRtmp()}
+                        >
+                          {localRtmpStatus.phase === "live"
+                            ? `⏹ 停止推流 (${localRtmpStatus.uptimeSec}s)`
+                            : localRtmpStatus.phase === "starting"
+                            ? "连接中..."
+                            : "📡 开始本机推流"}
+                        </button>
+                      )}
+                    </div>
+
+                    {rtmpProbeState.message && (
+                      <div className={`rtmp-status-line ${rtmpProbeState.ok ? "ok" : "err"}`}>
+                        {rtmpProbeState.message}
+                      </div>
+                    )}
+                    {localRtmpStatus.phase !== "idle" && (
+                      <div className={`rtmp-status-line ${localRtmpStatus.phase === "error" ? "err" : "ok"}`}>
+                        {localRtmpStatus.message}
+                      </div>
+                    )}
+                  </div>
                 </section>
               )}
 

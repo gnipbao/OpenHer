@@ -222,6 +222,7 @@ body,
   width: 100%;
   height: 100%;
   object-fit: cover;
+  object-position: center 18%;
   display: block;
   transition: opacity 0.4s ease;
 }
@@ -237,7 +238,8 @@ body,
   width: 100%;
   height: 100%;
   object-fit: cover;
-  background: transparent;
+  object-position: center 18%;
+  background: #070b14;
   opacity: 1;
   z-index: 1;
   pointer-events: none;
@@ -1483,17 +1485,17 @@ input[type="range"] {
 
 /* ========== DOUYIN / TIKTOK AUTHENTIC LIVE BROADCAST ROOM ========== */
 .viewport-wrap.live-stage {
-  width: min(56vh, 470px, calc(100% - 16px));
+  width: min(50vh, 450px, calc(100% - 16px));
   max-width: calc(100% - 16px);
-  height: min(78vh, 780px);
-  aspect-ratio: 9 / 15.2;
-  border-radius: 30px;
+  height: min(88vh, 800px);
+  aspect-ratio: 9 / 16;
+  border-radius: 26px;
   border-color: rgba(255, 255, 255, 0.18);
   box-shadow: 0 32px 100px rgba(0, 0, 0, 0.8), 0 0 0 1px rgba(251, 113, 133, 0.15);
 }
 .layout.clean-mode .viewport-wrap.live-stage {
-  width: min(58vh, 510px);
-  height: min(82vh, 840px);
+  width: min(54vh, 500px);
+  height: min(94vh, 890px);
 }
 
 .douyin-top-bar {
@@ -2006,4 +2008,153 @@ input[type="range"] {
     border-top: 1px solid var(--border);
     max-height: none;
   }
+}
+
+/* ========== BROADCAST OUTPUT MODE (OBS Studio / Douyin Live Companion ?broadcast=1) ========== */
+.layout.broadcast-mode {
+  grid-template-columns: 1fr;
+  background: #000;
+}
+.layout.broadcast-mode .panel-col,
+.layout.broadcast-mode .stage-topbar,
+.layout.broadcast-mode .call-dock,
+.layout.broadcast-mode .live-standby-dock,
+.layout.presenting .vidu-slim-status,
+.layout.presenting .vidu-sound-hint {
+  display: none !important;
+}
+.layout.broadcast-mode .stage-col {
+  padding: 0;
+  background: #070b14;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100vh;
+}
+.layout.broadcast-mode .viewport-wrap.live-stage {
+  width: min(100vw, calc(100vh * 9 / 16));
+  height: min(100vh, calc(100vw * 16 / 9));
+  max-width: 100vw;
+  max-height: 100vh;
+  aspect-ratio: 9 / 16;
+  border-radius: 0;
+  border: none;
+  box-shadow: none;
+}
+/* When browser window is already vertical (e.g. 9:16 popup) or user selects fill mode: 100% zero black borders! */
+@media (max-aspect-ratio: 10/16) {
+  .layout.broadcast-mode .viewport-wrap.live-stage {
+    width: 100vw;
+    height: 100vh;
+    aspect-ratio: auto;
+  }
+}
+.layout.broadcast-mode.fit-fill .viewport-wrap.live-stage {
+  width: 100vw;
+  height: 100vh;
+  max-width: 100vw;
+  max-height: 100vh;
+  aspect-ratio: auto;
+}
+
+/* Invisible-until-hovered bottom-right exit dock in Pure Broadcast Mode (zero UI captured when mouse away!) */
+.broadcast-hover-zone {
+  position: fixed;
+  right: 0;
+  bottom: 0;
+  z-index: 40;
+  padding: 20px 14px 14px 36px;
+}
+.broadcast-hover-dock {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 10px;
+  background: rgba(7, 11, 20, 0.84);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  backdrop-filter: blur(10px);
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(4px);
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+.broadcast-hover-zone:hover .broadcast-hover-dock,
+.broadcast-hover-dock:focus-within {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(0);
+}
+
+.douyin-ai-compliance-badge {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  z-index: 25;
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: rgba(255, 255, 255, 0.92);
+  background: rgba(8, 12, 20, 0.58);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  backdrop-filter: blur(8px);
+  pointer-events: none;
+}
+
+.douyin-rtmp-box {
+  margin-top: 8px;
+  padding: 10px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid rgba(148, 163, 184, 0.2);
+}
+.douyin-rtmp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+.inline-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.rtmp-actions-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.mini-btn.primary {
+  background: rgba(34, 211, 238, 0.16);
+  border-color: rgba(34, 211, 238, 0.45);
+  color: #a5f3fc;
+}
+.mini-btn.danger {
+  background: rgba(244, 63, 94, 0.16);
+  border-color: rgba(244, 63, 94, 0.45);
+  color: #fda4af;
+}
+.rtmp-status-line {
+  margin-top: 6px;
+  font-size: 11px;
+  line-height: 1.45;
+  padding: 5px 8px;
+  border-radius: 6px;
+  word-break: break-all;
+}
+.rtmp-status-line.ok {
+  background: rgba(16, 185, 129, 0.12);
+  color: #6ee7b7;
+}
+.rtmp-status-line.err {
+  background: rgba(244, 63, 94, 0.12);
+  color: #fda4af;
 }

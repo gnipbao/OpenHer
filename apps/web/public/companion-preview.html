@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenHer · 直播伴侣窗口准备</title>
+<style>
+  *{box-sizing:border-box}html,body{margin:0;width:100%;height:100%;background:#101319;color:#f4f5f6;font:16px/1.6 system-ui,sans-serif}main{max-width:36rem;padding:2rem}button{font:inherit;padding:.55em 1.2em;border:0;border-radius:.5em;cursor:pointer}output{display:block;margin:1em 0;color:#aedbd4}iframe{display:block;width:100%;height:100%;border:0;background:#000}
+</style>
+<main>
+  <h1>直播伴侣窗口准备</h1>
+  <p>在直播伴侣中采集 OpenHer 纯净源窗口。点一下画面，再按 Esc 打开控制台。点「纯净输出」返回竖屏画面。</p>
+  <button id="open">打开纯净源窗口</button>
+  <p>需要检查电脑声音时，在纯净源窗口按 Shift + T。六秒内会听到三段本地测试音，然后自动静音。这个测试不会启动直播、使用麦克风或调用云端语音。</p>
+  <output id="status" aria-live="polite">尚未运行音频测试</output>
+</main>
+<script>
+const source = '/?mode=live&present=1&aiLabel=1&fit=fill&audioSink=BlackHole';
+const channel = new BroadcastChannel('openher-companion-audio-check');
+if (location.search !== '?source') {
+  const status = document.querySelector('#status');
+  channel.onmessage = ({data}) => { if (typeof data === 'string') status.textContent = data; };
+  document.querySelector('#open').onclick = () => {
+    const innerH = Math.min(960, Math.max(560, screen.availHeight - 140));
+    const innerW = Math.round(innerH * 9 / 16);
+    const chromeH = Math.max(28, window.outerHeight - window.innerHeight);
+    const child = window.open(
+      location.pathname + '?source',
+      'OpenHerCompanionPreview',
+      'popup=yes,resizable=yes,width=' + innerW + ',height=' + (innerH + chromeH)
+    );
+    if (child) child.focus(); else status.textContent = '浏览器没有打开独立窗口';
+  };
+} else {
+  document.title = 'OpenHer 纯净源';
+  const view = document.createElement('iframe');
+  view.title = 'OpenHer 纯净源画面';
+  view.allow = 'autoplay; fullscreen';
+  let active = false;
+  const test = async e => {
+    if (!e.isTrusted || e.repeat || e.code !== 'KeyT' || !e.shiftKey || e.metaKey || e.ctrlKey || e.altKey || active) return;
+    e.preventDefault(); active = true;
+    let ctx, timer;
+    const marker = document.createElement('output');
+    marker.style.cssText = 'position:absolute;left:5%;right:5%;bottom:4%;margin:0;padding:8px 12px;background:#141b21;color:white;border-radius:8px;z-index:1';
+    try {
+      const w = view.contentWindow;
+      ctx = new w.AudioContext();
+      await ctx.resume();
+      const gain = ctx.createGain(), osc = ctx.createOscillator(), meter = ctx.createAnalyser();
+      gain.gain.value=0; osc.connect(gain).connect(meter).connect(ctx.destination);
+      meter.fftSize=2048;
+      const values=new Float32Array(meter.fftSize);
+      let peak=0;
+      const t=ctx.currentTime+.1;
+      [440,660,880].forEach((hz,i)=>{
+        const a=t+2*i;
+        osc.frequency.setValueAtTime(hz,a);
+        gain.gain.setValueAtTime(0,a);
+        gain.gain.linearRampToValueAtTime(.125,a+.04);
+        gain.gain.setValueAtTime(.125,a+1.16);
+        gain.gain.linearRampToValueAtTime(0,a+1.20);
+      });
+      document.body.append(marker);
+      const startedAt = performance.now();
+      channel.postMessage('正在播放三段本地测试音');
+      timer=setInterval(()=>{
+        meter.getFloatTimeDomainData(values);
+        for(const v of values)peak=Math.max(peak,Math.abs(v));
+        marker.textContent = `本地音画校准 · ${((performance.now()-startedAt)/1000).toFixed(1)} 秒`;
+      },70);
+      await new Promise(resolve=>{osc.onended=resolve;osc.start(t);osc.stop(t+5.6)});
+      channel.postMessage('本次源端音频峰值 '+(peak? (20*Math.log10(peak)).toFixed(1)+' dBFS':'未检出')+'。请另外核对直播伴侣的接收电平。');
+    } catch {channel.postMessage('本地测试音未能播放');}
+    finally {clearInterval(timer);marker.remove();if(ctx)await ctx.close().catch(()=>{});active=false;}
+  };
+  addEventListener('keydown',test);
+  view.addEventListener('load',()=>view.contentWindow.addEventListener('keydown',test));
+  view.src=source;
+  document.body.replaceChildren(view);
+}
+</script>
+</html>

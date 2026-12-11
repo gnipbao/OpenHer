@@ -18,6 +18,7 @@ import {
   type LiveRoomStats,
   type RenderMode,
   type ServerControlMessage,
+  type StageControlState,
   type ViduActionQueueState,
   type ViduModel,
   type ViduSessionStatus,
@@ -26,6 +27,15 @@ import { MossLiveClient, type MossAudioChunkEvent, type MossProtocolTrace } from
 import { AvatarServerClient } from "./avatarClient.js";
 import { ViduApiClient, ViduRealtimeSession } from "./viduClient.js";
 import { generateTestTonePcm16, pcm16DurationMs, resamplePcm16Mono } from "./audioResampler.js";
+import { createDycastDeliveryFilter } from "./dycastDelivery.js";
+import {
+  LocalRtmpRelay,
+  composeRtmpUrl,
+  detectFfmpegCapabilities,
+  isValidRtmpUrl,
+  maskRtmpUrl,
+  probeRtmpEndpoint,
+} from "./rtmpRelay.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../../..");
@@ -46,6 +56,158 @@ const MOSS_API_BASE = process.env.MOSS_API_BASE || "https://api.mosi.cn";
 const DEFAULT_VIDU_MODEL: ViduModel = process.env.VIDU_MODEL === "vidu-s3" ? "vidu-s3" : "vidu-s2";
 const GPU_UPLOAD_COMPRESS_THRESHOLD = 280 * 1024; // Compress >280KB PNG to JPEG q92 for fast SSH upload
 const LIVE_WEBHOOK_URL = `http://127.0.0.1:${PORT}/api/danmaku`;
+const ENV_LIVE_RTMP_URL = composeRtmpUrl(
+  process.env.LIVE_RTMP_URL || process.env.LIVE_RTMP_SERVER || "",
+  process.env.LIVE_RTMP_URL ? "" : process.env.LIVE_RTMP_KEY || ""
+);
+const localRtmpRelay = new LocalRtmpRelay();
+let lastDouyinLikeReplyTs = 0;
+
+const stageControlState: StageControlState = {
+  fit: "9x16",
+  showAiLabel: true,
+  showHud: false,
+  commandSeq: 0,
+};
+
+function updateStageControl(patch: Partial<StageControlState>): StageControlState {
+  if (patch.fit === "9x16" || patch.fit === "fill") stageControlState.fit = patch.fit;
+  if (typeof patch.showAiLabel === "boolean") stageControlState.showAiLabel = patch.showAiLabel;
+  if (typeof patch.showHud === "boolean") stageControlState.showHud = patch.showHud;
+  if (typeof patch.presenting === "boolean") stageControlState.presenting = patch.presenting;
+  if (patch.lastCommand) stageControlState.lastCommand = patch.lastCommand;
+  stageControlState.commandSeq += 1;
+  broadcastJson({ type: "stage.control", state: { ...stageControlState } });
+  return { ...stageControlState };
+}
+
+function resolveRequestedRtmpUrl(input?: {
+  url?: string;
+  server?: string;
+  key?: string;
+  useEnv?: boolean;
+}): string {
+  if (input?.useEnv) return ENV_LIVE_RTMP_URL;
+  const direct = composeRtmpUrl(input?.url || input?.server, input?.key);
+  if (direct) return direct;
+  return "";
+}
+
+function normalizeExternalDanmakuItem(raw: Record<string, any>): {
+  skip?: boolean;
+  user: string;
+  content: string;
+  danmakuType: DanmakuType;
+  gift?: string;
+  count?: number;
+  source: string;
+  interrupt: boolean;
+  autoReply?: boolean;
+} {
+  // Unwrap nested `data` object used by popular Douyin WS tools like dycast / DouyinLiveWebFetcher
+  const src: Record<string, any> =
+    raw.data && typeof raw.data === "object" && !Array.isArray(raw.data)
+      ? { ...raw, ...raw.data }
+      : raw;
+
+  const userObj = typeof src.user === "object" && src.user !== null ? src.user : null;
+  const user = String(
+    userObj?.nickname ||
+      userObj?.name ||
+      src.nickname ||
+      src.username ||
+      src.sender ||
+      (typeof src.user === "string" ? src.user : "") ||
+      "直播间观众"
+  );
+
+  const methodOrType = String(
+    raw.method || raw.event || src.danmakuType || raw.type || src.type || ""
+  ).toLowerCase();
+
+  // Skip dycast room-info handshake objects and non-chat room stats/rank/control events
+  if (
+    (!methodOrType && !src.content && !src.text && !src.message && !src.gift && !src.giftName) ||
+    methodOrType.includes("roomuserseq") ||
+    methodOrType.includes("roomstats") ||
+    methodOrType.includes("roomrank") ||
+    methodOrType.includes("roomdatasync") ||
+    methodOrType.includes("controlmessage") ||
+    methodOrType.includes("fansclub")
+  ) {
+    return {
+      skip: true,
+      user,
+      content: "",
+      danmakuType: "chat",
+      source: String(src.source || "dycast"),
+      interrupt: false,
+    };
+  }
+
+  let danmakuType: DanmakuType = "chat";
+  if (methodOrType.includes("superchat") || methodOrType === "sc") {
+    danmakuType = "superchat";
+  } else if (methodOrType.includes("gift")) {
+    danmakuType = "gift";
+  } else if (methodOrType.includes("member") || methodOrType.includes("enter") || methodOrType.includes("join")) {
+    danmakuType = "enter";
+  } else if (methodOrType.includes("social")) {
+    return {
+      user,
+      content: String(src.content || "刚刚关注了主播"),
+      danmakuType: "chat",
+      source: String(src.source || "dycast"),
+      interrupt: false,
+      autoReply: typeof src.autoReply === "boolean" ? src.autoReply : undefined,
+    };
+  } else if (methodOrType.includes("like") || methodOrType.includes("digg")) {
+    // Gently throttle Douyin like floods (at most 1 thank-you every 15s) unless forced
+    const now = Date.now();
+    if (!src.force && now - lastDouyinLikeReplyTs < 15_000) {
+      return {
+        skip: true,
+        user,
+        content: "",
+        danmakuType: "chat",
+        source: String(src.source || "douyin"),
+        interrupt: false,
+      };
+    }
+    lastDouyinLikeReplyTs = now;
+    const likeCount = Number(src.count || src.likeCount || src.total || 1);
+    return {
+      user,
+      content: `给主播狂点了 ${Math.max(1, Math.round(likeCount))} 个赞`,
+      danmakuType: "chat",
+      source: String(src.source || "douyin"),
+      interrupt: false,
+      autoReply: typeof src.autoReply === "boolean" ? src.autoReply : undefined,
+    };
+  }
+
+  const giftObj = typeof src.gift === "object" && src.gift !== null ? src.gift : null;
+  const giftRaw = src.giftName || src.gift_name || giftObj?.name || (typeof src.gift === "string" ? src.gift : "");
+  const gift = giftRaw ? String(giftRaw) : undefined;
+  const countNum = Number(
+    src.count ?? giftObj?.count ?? src.giftCount ?? src.gift_count ?? src.repeat_count ?? src.combo_count
+  );
+  const count = Number.isFinite(countNum) && countNum > 0 ? Math.round(countNum) : undefined;
+  const content = String(
+    src.content || src.text || src.message || (danmakuType === "gift" ? gift || "送出礼物" : "")
+  );
+
+  return {
+    user,
+    content,
+    danmakuType,
+    gift,
+    count,
+    source: String(src.source || (raw.method || raw.data ? "douyin" : "webhook")),
+    interrupt: Boolean(src.interrupt),
+    autoReply: typeof src.autoReply === "boolean" ? src.autoReply : undefined,
+  };
+}
 
 export interface CuratedMossVoice {
   id: string;
@@ -1219,41 +1381,179 @@ const server = http.createServer((req, res) => {
   if (urlObj.pathname === "/api/danmaku" && req.method === "POST") {
     readJsonBody(req)
       .then((body) => {
-        const user = String(body.user || body.nickname || body.username || body.sender || "直播间观众");
-        const content = String(body.content || body.text || body.message || "");
-        const rawType = String(body.danmakuType || body.type || "chat").toLowerCase();
-        const danmakuType: DanmakuType =
-          rawType === "gift" || rawType === "enter" || rawType === "superchat" ? rawType : "chat";
-        if (!content.trim() && danmakuType === "chat") {
-          res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ ok: false, error: "content/text is required" }));
-          return;
+        const rawList: Array<Record<string, any>> = Array.isArray(body)
+          ? body
+          : Array.isArray(body.events)
+          ? body.events
+          : [body];
+        const accepted: Array<{ id: string; status: string; danmakuType: DanmakuType }> = [];
+        let skipped = 0;
+
+        for (const entry of rawList) {
+          if (!entry || typeof entry !== "object") continue;
+          const norm = normalizeExternalDanmakuItem(entry);
+          if (norm.skip) {
+            skipped += 1;
+            continue;
+          }
+          if (!norm.content.trim() && norm.danmakuType === "chat") {
+            if (rawList.length === 1) {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ ok: false, error: "content/text is required" }));
+              return;
+            }
+            skipped += 1;
+            continue;
+          }
+          const item = ingestDanmaku(
+            {
+              user: norm.user,
+              content: norm.content,
+              danmakuType: norm.danmakuType,
+              gift: norm.gift,
+              count: norm.count,
+              source: norm.source,
+              interrupt: norm.interrupt,
+            },
+            { allowAutoReply: norm.autoReply }
+          );
+          accepted.push({ id: item.id, status: item.status, danmakuType: item.danmakuType });
         }
-        const allowAuto = typeof body.autoReply === "boolean" ? body.autoReply : undefined;
-        const item = ingestDanmaku(
-          {
-            user,
-            content,
-            danmakuType,
-            gift: body.gift ? String(body.gift) : undefined,
-            count: typeof body.count === "number" ? body.count : undefined,
-            source: body.source ? String(body.source) : "webhook",
-            interrupt: Boolean(body.interrupt),
-          },
-          { allowAutoReply: allowAuto }
-        );
+
+        const first = accepted[0];
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(
           JSON.stringify({
             ok: true,
-            id: item.id,
-            status: item.status,
+            id: first?.id ?? null,
+            status: first?.status ?? (skipped > 0 ? "throttled" : "empty"),
+            acceptedCount: accepted.length,
+            skippedCount: skipped,
             liveSessionActive: Boolean(getActiveMossClient()),
           })
         );
       })
       .catch((err) => {
         res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: String(err) }));
+      });
+    return;
+  }
+
+  if (urlObj.pathname === "/api/stage/state" && req.method === "GET") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        ok: true,
+        stageControl: stageControlState,
+        autoReplyDanmaku,
+        idleChatterSec,
+        liveSessionActive: Boolean(getActiveMossClient()),
+        liveModeActive: Boolean(getActiveLiveMossClient()),
+        viduStatus: getCurrentViduStatus(),
+        viduActions: getCurrentViduActions(),
+        stats: getLiveStats(),
+      })
+    );
+    return;
+  }
+
+  if (urlObj.pathname === "/api/stage/control" && req.method === "POST") {
+    readJsonBody(req)
+      .then((body) => {
+        if (typeof body.autoReplyDanmaku === "boolean") {
+          autoReplyDanmaku = body.autoReplyDanmaku;
+          broadcastJson({
+            type: "live.config",
+            autoReply: autoReplyDanmaku,
+            webhookUrl: LIVE_WEBHOOK_URL,
+            idleChatterSec,
+          });
+        }
+        if (typeof body.idleChatterSec === "number") {
+          setIdleChatterSeconds(body.idleChatterSec);
+        }
+        const next = updateStageControl({
+          fit: body.fit === "fill" ? "fill" : body.fit === "9x16" ? "9x16" : undefined,
+          showAiLabel: typeof body.showAiLabel === "boolean" ? body.showAiLabel : undefined,
+          showHud: typeof body.showHud === "boolean" ? body.showHud : undefined,
+          presenting: typeof body.presenting === "boolean" ? body.presenting : undefined,
+          lastCommand:
+            body.command === "hangup" || body.command === "resubscribe" || body.command === "sync"
+              ? body.command
+              : undefined,
+        });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, stageControl: next, autoReplyDanmaku, idleChatterSec }));
+      })
+      .catch((err) => {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: String(err) }));
+      });
+    return;
+  }
+
+  if (urlObj.pathname === "/api/douyin/snippet" && req.method === "GET") {
+    try {
+      const scriptPath = path.join(REPO_ROOT, "scripts", "douyin-danmaku-bridge.mjs");
+      const snippet = execFileSync(
+        process.execPath,
+        [scriptPath, "--browser-snippet", "--gateway", `http://127.0.0.1:${PORT}`],
+        { encoding: "utf-8", timeout: 4000 }
+      );
+      res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end(snippet);
+    } catch (err) {
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error: String(err) }));
+    }
+    return;
+  }
+
+  if (urlObj.pathname === "/api/rtmp/config" && req.method === "GET") {
+    const ffmpeg = detectFfmpegCapabilities();
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        ok: true,
+        hasEnvRtmp: isValidRtmpUrl(ENV_LIVE_RTMP_URL),
+        maskedEnvUrl: ENV_LIVE_RTMP_URL ? maskRtmpUrl(ENV_LIVE_RTMP_URL) : "",
+        ffmpeg,
+        relay: localRtmpRelay.status,
+      })
+    );
+    return;
+  }
+
+  if (urlObj.pathname === "/api/rtmp/probe" && req.method === "POST") {
+    readJsonBody(req)
+      .then(async (body) => {
+        const target = resolveRequestedRtmpUrl({
+          url: typeof body.url === "string" ? body.url : undefined,
+          server: typeof body.server === "string" ? body.server : undefined,
+          key: typeof body.key === "string" ? body.key : undefined,
+          useEnv: Boolean(body.useEnv),
+        });
+        const result = await probeRtmpEndpoint(target);
+        res.writeHead(result.ok ? 200 : 400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(result));
+      })
+      .catch((err) => {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: String(err) }));
+      });
+    return;
+  }
+
+  if (urlObj.pathname === "/api/rtmp/stop" && req.method === "POST") {
+    localRtmpRelay
+      .stop("http_stop")
+      .then(() => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, relay: localRtmpRelay.status }));
+      })
+      .catch((err) => {
+        res.writeHead(500, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: false, error: String(err) }));
       });
     return;
@@ -1622,6 +1922,9 @@ const server = http.createServer((req, res) => {
         avatarServer: avatarClient.info,
         avatarDiag: avatarClient.diagnosticsMeta,
         viduStatus: getCurrentViduStatus(),
+        hasEnvRtmp: isValidRtmpUrl(ENV_LIVE_RTMP_URL),
+        maskedEnvRtmpUrl: ENV_LIVE_RTMP_URL ? maskRtmpUrl(ENV_LIVE_RTMP_URL) : "",
+        rtmpRelay: localRtmpRelay.status,
       })
     );
     return;
@@ -1709,7 +2012,162 @@ const server = http.createServer((req, res) => {
   res.end(JSON.stringify({ error: "Not found" }));
 });
 
-const wss = new WebSocketServer({ server, path: "/ws" });
+const wss = new WebSocketServer({ noServer: true });
+const rtmpWss = new WebSocketServer({ noServer: true });
+const dycastWss = new WebSocketServer({ noServer: true });
+const filterDycastDelivery = createDycastDeliveryFilter();
+
+server.on("upgrade", (req, socket, head) => {
+  const pathname = new URL(req.url || "/", `http://127.0.0.1:${PORT}`).pathname;
+  if (pathname === "/ws") {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit("connection", ws, req);
+    });
+    return;
+  }
+  if (pathname === "/ws/rtmp-relay") {
+    rtmpWss.handleUpgrade(req, socket, head, (ws) => {
+      rtmpWss.emit("connection", ws, req);
+    });
+    return;
+  }
+  if (pathname === "/ws/dycast" || pathname === "/ws/danmaku") {
+    dycastWss.handleUpgrade(req, socket, head, (ws) => {
+      dycastWss.emit("connection", ws, req);
+    });
+    return;
+  }
+  socket.destroy();
+});
+
+// Native dycast / Douyin danmaku WebSocket receiver (dycast acts as WS client pushing DyMessage[] arrays)
+dycastWss.on("connection", (ws) => {
+  broadcastJson({
+    type: "log",
+    level: "info",
+    source: "gateway",
+    message: "✓ dycast / 外部弹幕 WebSocket 已直连到 /ws/dycast",
+    ts: Date.now(),
+  });
+  ws.on("message", (data) => {
+    try {
+      const text = Buffer.isBuffer(data) ? data.toString("utf-8") : String(data);
+      const parsed = JSON.parse(text);
+      const list: Array<Record<string, any>> = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.events)
+        ? parsed.events
+        : Array.isArray(parsed?.messages)
+        ? parsed.messages
+        : [parsed];
+      for (const entry of list) {
+        if (!entry || typeof entry !== "object") continue;
+        const norm = normalizeExternalDanmakuItem({ ...entry, source: entry.source || "dycast" });
+        if (norm.skip) continue;
+        if (!norm.content.trim() && norm.danmakuType === "chat") continue;
+        const delivery = filterDycastDelivery(entry, norm.danmakuType === "gift", norm.count);
+        if (!delivery) continue;
+        ingestDanmaku(
+          {
+            user: norm.user,
+            content: norm.content,
+            danmakuType: norm.danmakuType,
+            gift: norm.gift,
+            count: delivery.count,
+            source: norm.source,
+            interrupt: norm.interrupt,
+          },
+          { allowAutoReply: norm.autoReply }
+        );
+      }
+    } catch {
+      // Ignore non-JSON heartbeat/ping frames
+    }
+  });
+  ws.on("close", () => {
+    broadcastJson({
+      type: "log",
+      level: "warn",
+      source: "gateway",
+      message: "dycast / 外部弹幕 WebSocket 已断开",
+      ts: Date.now(),
+    });
+  });
+});
+
+rtmpWss.on("connection", (ws) => {
+  const onStatus = (status: ReturnType<LocalRtmpRelay["status"]["valueOf"]> | any) => {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "rtmp.status", status }));
+    }
+  };
+  const onLog = (level: "info" | "warn" | "error", message: string) => {
+    broadcastJson({ type: "log", level, source: "gateway", message, ts: Date.now() });
+  };
+  localRtmpRelay.on("status", onStatus);
+  localRtmpRelay.on("log", onLog);
+  onStatus(localRtmpRelay.status);
+
+  ws.on("message", async (data, isBinary) => {
+    if (isBinary) {
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+      localRtmpRelay.writeChunk(buf);
+      return;
+    }
+    try {
+      const msg = JSON.parse(data.toString("utf-8"));
+      if (msg.type === "start") {
+        const targetUrl = resolveRequestedRtmpUrl({
+          url: typeof msg.url === "string" ? msg.url : undefined,
+          server: typeof msg.server === "string" ? msg.server : undefined,
+          key: typeof msg.key === "string" ? msg.key : undefined,
+          useEnv: Boolean(msg.useEnv),
+        });
+        if (!isValidRtmpUrl(targetUrl)) {
+          onStatus({
+            phase: "error",
+            uptimeSec: 0,
+            bytesIn: 0,
+            lastError: "推流地址未配置或格式错误（需 rtmp:// 或 rtmps://）",
+            message: "推流地址无效",
+          });
+          return;
+        }
+        await localRtmpRelay.start({
+          rtmpUrl: targetUrl,
+          fps: Number(msg.fps) || 30,
+          videoBitrateKbps: Number(msg.videoBitrateKbps) || 3500,
+          audioBitrateKbps: Number(msg.audioBitrateKbps) || 128,
+        });
+        broadcastJson({
+          type: "log",
+          level: "info",
+          source: "gateway",
+          message: `📡 已启动本机 FFmpeg RTMP 推流 → ${maskRtmpUrl(targetUrl)}`,
+          ts: Date.now(),
+        });
+      } else if (msg.type === "stop") {
+        await localRtmpRelay.stop("client_stop");
+      }
+    } catch (err) {
+      onStatus({
+        phase: "error",
+        uptimeSec: 0,
+        bytesIn: 0,
+        lastError: String(err),
+        message: `RTMP 推流控制错误：${String(err)}`,
+      });
+    }
+  });
+
+  ws.on("close", () => {
+    localRtmpRelay.off("status", onStatus);
+    localRtmpRelay.off("log", onLog);
+    if (localRtmpRelay.isActive) {
+      void localRtmpRelay.stop("ws_closed");
+    }
+  });
+});
 
 wss.on("connection", (ws) => {
   connectedClients.add(ws);
@@ -2612,7 +3070,33 @@ wss.on("connection", (ws) => {
           const session = new ViduRealtimeSession(viduApi);
           vidu = session;
           activeViduSessions.set(ws, session);
+          const monitorPcm = msg.viduPcmMonitor === true && requestedAppMode === "live";
+          if (monitorPcm) {
+            // Only the controller that opted in and owns this Vidu session gets the paced PCM.
+            session.on("pcm_fed", (pcm: Uint8Array, sequence: number, firstOfRun: boolean) => {
+              if (vidu !== session || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 64 * 1024) return;
+              const packet = new Uint8Array(6 + pcm.byteLength);
+              packet[0] = BIN_TAG.VIDU_MONITOR_PCM;
+              packet[1] = firstOfRun ? 1 : 0;
+              new DataView(packet.buffer).setUint32(2, sequence, true);
+              packet.set(pcm, 6);
+              ws.send(packet);
+            });
+            session.on("pcm_interrupted", () => {
+              if (vidu === session && ws.readyState === WebSocket.OPEN) {
+                ws.send(Uint8Array.of(BIN_TAG.VIDU_MONITOR_PCM, 2));
+              }
+            });
+          }
           session.on("status", (status: ViduSessionStatus) => {
+            if (
+              monitorPcm &&
+              vidu === session &&
+              ws.readyState === WebSocket.OPEN &&
+              ["stopping", "idle", "error", "unconfirmed"].includes(status.phase)
+            ) {
+              ws.send(Uint8Array.of(BIN_TAG.VIDU_MONITOR_PCM, 3));
+            }
             if (status.phase === "unconfirmed" && status.liveId) {
               unconfirmedViduSessions.set(status.liveId, session);
             } else if (status.phase === "idle" && status.lastLiveId) {
@@ -2666,6 +3150,9 @@ wss.on("connection", (ws) => {
           }
 
           try {
+            const resolvedViduRtmpUrls = (msg.viduConfig?.rtmpUrls || [])
+              .map((u) => (u === "__ENV__" ? ENV_LIVE_RTMP_URL : u))
+              .filter((u) => isValidRtmpUrl(u));
             await session.start({
               model: msg.viduConfig?.model || DEFAULT_VIDU_MODEL,
               resolution: msg.viduConfig?.resolution || "720p",
@@ -2677,7 +3164,7 @@ wss.on("connection", (ws) => {
               enableActionLib: msg.viduConfig?.enableActionLib ?? true,
               actionLibraryId: msg.viduConfig?.actionLibraryId,
               enableRecording: msg.viduConfig?.enableRecording,
-              rtmpUrls: msg.viduConfig?.rtmpUrls,
+              rtmpUrls: resolvedViduRtmpUrls.length > 0 ? resolvedViduRtmpUrls : undefined,
             });
           } catch (err) {
             const errMsg = err instanceof Error ? err.message : String(err);
@@ -3149,7 +3636,10 @@ wss.on("connection", (ws) => {
 const shutdownAll = async (sig: string) => {
   const viduList = Array.from(activeViduSessions.values());
   activeViduSessions.clear();
-  await Promise.allSettled(viduList.map((s) => s.stop(`gateway_${sig}`)));
+  await Promise.allSettled([
+    ...viduList.map((s) => s.stop(`gateway_${sig}`)),
+    localRtmpRelay.stop(`gateway_${sig}`),
+  ]);
   process.exit(0);
 };
 process.once("SIGINT", () => void shutdownAll("SIGINT"));

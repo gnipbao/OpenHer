@@ -461,6 +461,8 @@ export class ViduRealtimeSession extends EventEmitter {
   private prefillFramesRemaining = 0;
   private pacerEpochMs = 0;
   private pacerFedMs = 0;
+  private monitorRunId = "";
+  private monitorFrameSequence = 0;
   private static readonly PREROLL_TARGET_BYTES = VIDU_BYTES_PER_MS * 160; // 160ms jitter cushion at turn start
   private static readonly PREROLL_MAX_WAIT_MS = 200;
   private static readonly PREFILL_BURST_FRAMES = 3; // 3 frames @ 20ms fills Vidu's render jitter buffer cleanly
@@ -599,7 +601,9 @@ export class ViduRealtimeSession extends EventEmitter {
         };
       }
 
-      const validRtmp = (opts.rtmpUrls || []).map((u) => u.trim()).filter((u) => u.startsWith("rtmp://"));
+      const validRtmp = (opts.rtmpUrls || [])
+        .map((u) => u.trim())
+        .filter((u) => /^rtmps?:\/\//i.test(u));
       if (validRtmp.length > 0) {
         body.rtmp_urls = validRtmp.slice(0, 5);
       }
@@ -1108,6 +1112,7 @@ export class ViduRealtimeSession extends EventEmitter {
     // Never send a stale type=7 that would wipe a newer turn already playing!
     if (this.isLive && isActiveRun) {
       this.sendSignal(TYPE_INTERRUPT, {});
+      this.emit("pcm_interrupted");
       this.emit("log", "warn", `⚡ 微度实时打断 (type=7 audio_interrupted · 已喂 ${playedMs}ms)`);
       return { playedMs, sentSignal: true };
     }
@@ -1162,6 +1167,9 @@ export class ViduRealtimeSession extends EventEmitter {
     if (filled > 0 && this.ws && this.ws.readyState === WebSocket.OPEN) {
       // Send uniform 40ms (1920B) frame (trailing zero bytes only on final end-of-turn tail)
       this.ws.send(out);
+      const firstOfRun = this.monitorRunId !== headRunId;
+      this.monitorRunId = headRunId;
+      this.emit("pcm_fed", out, this.monitorFrameSequence++ >>> 0, firstOfRun);
       this.totalAudioBytes += filled;
       const isPrefill = this.prefillFramesRemaining > 0;
       if (isPrefill) {

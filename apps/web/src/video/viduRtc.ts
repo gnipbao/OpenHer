@@ -125,6 +125,7 @@ function readElementFrameCounts(v: HTMLVideoElement | null): { presented: number
 export class ViduRtcPlayer {
   private engine: any = null;
   private kind: "artc" | "trtc" | "" = "";
+  private allowRemoteAudio = true;
   private videoEl: HTMLVideoElement | null = null;
   private cb: ViduRtcCallbacks;
   private sessionSeq = 0;
@@ -163,6 +164,14 @@ export class ViduRtcPlayer {
   private lumaCanvas: HTMLCanvasElement | null = null;
   private lumaCtx: CanvasRenderingContext2D | null = null;
   private primeAudioCtx: AudioContext | null = null;
+  private lastFrameAdvanceTs = 0;
+  private autoResubscribeAttempts = 0;
+  private static readonly FREEZE_FALLBACK_MS = 6500;
+  private static readonly MAX_AUTO_RESUBSCRIBE = 3;
+  private outputDeviceId = "";
+  private audioSinkObserver: MutationObserver | null = null;
+  private artcAudioRoutes = new Map<string, { element: HTMLAudioElement; deviceId: string; track: MediaStreamTrack }>();
+  private pendingArtcAudio = new Map<string, { element: HTMLAudioElement; deviceId: string }>();
 
   constructor(cb: ViduRtcCallbacks) {
     this.cb = cb;
@@ -378,6 +387,8 @@ export class ViduRtcPlayer {
         this.firstFrameRendered = true;
         this.waitingTimeout = false;
         this.firstFrameTs = Date.now();
+        this.lastFrameAdvanceTs = this.firstFrameTs;
+        this.autoResubscribeAttempts = 0;
         if (this.firstFrameTimer !== null) {
           window.clearTimeout(this.firstFrameTimer);
           this.firstFrameTimer = null;
@@ -419,6 +430,8 @@ export class ViduRtcPlayer {
           rvfcId = null;
           if (!rvfcActive) return;
           this.rvfcFrameCount += 1;
+          this.lastFrameAdvanceTs = Date.now();
+          this.autoResubscribeAttempts = 0;
           this.markFirstFrameIfReady(true);
           scheduleRvfc();
         });
@@ -435,11 +448,22 @@ export class ViduRtcPlayer {
       if (!this.firstFrameRendered) {
         this.markFirstFrameIfReady(false);
       } else if (pollTick % 5 === 0) {
-        // Every ~1s while live, update presented/decoded frame counters for diagnostics!
+        // Every ~1s while live, update presented/decoded frame counters and detect network freeze/blackout!
         const prev = this.presentedFrames;
         this.syncInboundFrameCounters();
         if (this.presentedFrames !== prev) {
+          this.lastFrameAdvanceTs = Date.now();
+          this.autoResubscribeAttempts = 0;
           this.emitState();
+        } else if (this.channelActive && this.lastFrameAdvanceTs > 0) {
+          const v = this.videoEl;
+          const stalledMs = Date.now() - this.lastFrameAdvanceTs;
+          const surfaceLost = Boolean(!v || v.videoWidth < MIN_REAL_VIDEO_DIM || v.readyState < 2);
+          if (surfaceLost || stalledMs >= ViduRtcPlayer.FREEZE_FALLBACK_MS) {
+            this.handleLiveStreamFreeze(
+              surfaceLost ? "视频流尺寸丢失，自动切回高清底图防白/黑屏" : `视频流停帧 ${Math.round(stalledMs / 1000)}s，自动切回高清底图并尝试重连`
+            );
+          }
         }
       }
     }, 200);
@@ -458,8 +482,178 @@ export class ViduRtcPlayer {
     };
   }
 
-  async join(rtc: ViduRtcCredentials, videoEl: HTMLVideoElement): Promise<void> {
+  private async applyOutputSinkToMediaEl(el: HTMLMediaElement | null, deviceId: string): Promise<boolean> {
+    if (!el) return false;
+    const anyEl = el as HTMLMediaElement & { setSinkId?: (id: string) => Promise<void> };
+    if (typeof anyEl.setSinkId !== "function") return false;
+    try {
+      await anyEl.setSinkId(deviceId || "");
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private releaseArtcAudio(uid: string): void {
+    const pending = this.pendingArtcAudio.get(uid);
+    this.pendingArtcAudio.delete(uid);
+    if (pending) {
+      pending.element.pause();
+      pending.element.srcObject = null;
+    }
+
+    const route = this.artcAudioRoutes.get(uid);
+    this.artcAudioRoutes.delete(uid);
+    if (route) {
+      route.element.pause();
+      route.element.srcObject = null;
+      try {
+        this.engine?.setRemoteAudioVolume?.(uid, 100);
+      } catch {}
+    }
+  }
+
+  private async routeArtcAudio(uid: string): Promise<boolean> {
+    if (!this.allowRemoteAudio) return false;
+    const engine = this.engine;
+    const deviceId = this.outputDeviceId;
+    if (
+      this.kind !== "artc" || !deviceId || !uid ||
+      typeof engine?.getAudioTrack !== "function" || typeof engine.setRemoteAudioVolume !== "function"
+    ) return false;
+
+    const active = this.artcAudioRoutes.get(uid);
+    if (this.pendingArtcAudio.get(uid)?.deviceId === deviceId) {
+      return active?.deviceId === deviceId;
+    }
+    const previousPending = this.pendingArtcAudio.get(uid);
+    if (previousPending) {
+      previousPending.element.pause();
+      previousPending.element.srcObject = null;
+    }
+
+    // AliRTC's own audio element is detached, and some playout configurations
+    // use an SDK-owned AudioContext. Use the subscribed receiver track directly.
+    const element = document.createElement("audio");
+    const pending = { element, deviceId };
+    this.pendingArtcAudio.set(uid, pending);
+    const current = () =>
+      this.engine === engine && this.outputDeviceId === deviceId && this.pendingArtcAudio.get(uid) === pending;
+
+    let installed = false;
+    try {
+      const track = await engine.getAudioTrack(uid);
+      if (!current() || track?.kind !== "audio" || track.readyState === "ended") return false;
+      if (active?.deviceId === deviceId && active.track === track && !active.element.paused) return true;
+      if (!(await this.applyOutputSinkToMediaEl(element, deviceId)) || !current()) {
+        throw new Error("浏览器无法选择此播放设备");
+      }
+      element.srcObject = new MediaStream([track]);
+      await element.play();
+      if (!current()) return false;
+      engine.setRemoteAudioVolume(uid, 0);
+      if (active) {
+        active.element.pause();
+        active.element.srcObject = null;
+      }
+      this.artcAudioRoutes.set(uid, { element, deviceId, track });
+      installed = true;
+      track.addEventListener("ended", () => {
+        if (this.artcAudioRoutes.get(uid)?.element === element) this.releaseArtcAudio(uid);
+      }, { once: true });
+      this.cb.onLog("info", "微度远端音轨已定向到选定播放设备");
+      return true;
+    } catch (err) {
+      if (current()) this.cb.onLog("warn", `微度远端音频定向失败: ${String(err)}`);
+      return false;
+    } finally {
+      if (this.pendingArtcAudio.get(uid) === pending) this.pendingArtcAudio.delete(uid);
+      if (!installed) {
+        element.pause();
+        element.srcObject = null;
+      }
+    }
+  }
+
+  private async applyOutputSinkEverywhere(deviceId: string): Promise<number> {
+    if (!this.allowRemoteAudio) return 0;
+    let applied = 0;
+    const e = this.engine;
+    if (this.kind === "artc") {
+      if (!deviceId) {
+        for (const uid of new Set([...this.artcAudioRoutes.keys(), ...this.pendingArtcAudio.keys()])) {
+          this.releaseArtcAudio(uid);
+        }
+        return 0;
+      }
+      const users: string[] = typeof e?.getOnlineRemoteUsers === "function"
+        ? e.getOnlineRemoteUsers()
+        : [this.lastRemoteUid];
+      const results = await Promise.all(users.map((uid) => this.routeArtcAudio(uid)));
+      return results.filter(Boolean).length;
+    }
+    if (this.kind === "trtc" && typeof e?.setCurrentSpeaker === "function") {
+      try {
+        await e.setCurrentSpeaker(deviceId || "default");
+        applied += 1;
+      } catch {
+        // Fall back to media elements if the SDK rejects the target.
+      }
+    }
+    if (await this.applyOutputSinkToMediaEl(this.videoEl, deviceId)) {
+      applied += 1;
+    }
+    if (typeof document !== "undefined") {
+      const mediaEls = document.querySelectorAll("audio, video");
+      for (const el of Array.from(mediaEls)) {
+        if (el === this.videoEl) continue;
+        if (await this.applyOutputSinkToMediaEl(el as HTMLMediaElement, deviceId)) {
+          applied += 1;
+        }
+      }
+    }
+    return applied;
+  }
+
+  private ensureAudioSinkObserver(): void {
+    if (this.kind === "artc" || this.audioSinkObserver || !this.outputDeviceId || typeof MutationObserver === "undefined" || typeof document === "undefined") {
+      return;
+    }
+    const obs = new MutationObserver((mutations) => {
+      if (!this.outputDeviceId) return;
+      for (const m of mutations) {
+        for (const node of Array.from(m.addedNodes)) {
+          if (node.nodeType !== 1) continue;
+          const el = node as HTMLElement;
+          if (el.tagName === "AUDIO" || el.tagName === "VIDEO") {
+            void this.applyOutputSinkToMediaEl(el as HTMLMediaElement, this.outputDeviceId);
+          } else if (typeof el.querySelectorAll === "function") {
+            for (const sub of Array.from(el.querySelectorAll("audio, video"))) {
+              void this.applyOutputSinkToMediaEl(sub as HTMLMediaElement, this.outputDeviceId);
+            }
+          }
+        }
+      }
+    });
+    obs.observe(document.body, { childList: true, subtree: true });
+    this.audioSinkObserver = obs;
+  }
+
+  async setOutputDevice(deviceId: string): Promise<{ ok: boolean; appliedCount: number }> {
+    this.outputDeviceId = deviceId || "";
+    if (this.outputDeviceId && this.channelActive) {
+      this.ensureAudioSinkObserver();
+    } else if (!this.outputDeviceId && this.audioSinkObserver) {
+      this.audioSinkObserver.disconnect();
+      this.audioSinkObserver = null;
+    }
+    const appliedCount = await this.applyOutputSinkEverywhere(this.outputDeviceId);
+    return { ok: true, appliedCount };
+  }
+
+  async join(rtc: ViduRtcCredentials, videoEl: HTMLVideoElement, allowRemoteAudio = true): Promise<void> {
     await this.leave();
+    this.allowRemoteAudio = allowRemoteAudio;
     const mySeq = ++this.sessionSeq;
     this.videoEl = videoEl;
     this.channelActive = true;
@@ -471,9 +665,13 @@ export class ViduRtcPlayer {
     } catch {}
     // AliRTC 7.1.9 renders remote video MUTED on <video> (and plays remote audio on its own internal <audio> element)!
     // Keeping <video> muted for AliRTC prevents Chrome autoplay rejection & decoder restarts!
-    videoEl.muted = rtc.provider === "artc";
+    videoEl.muted = rtc.provider === "artc" || !allowRemoteAudio;
     videoEl.volume = 1.0;
     this.attachVideoFrameObservers(videoEl);
+    if (this.outputDeviceId && rtc.provider === "trtc") {
+      this.ensureAudioSinkObserver();
+      void this.applyOutputSinkEverywhere(this.outputDeviceId);
+    }
     // Start the first-frame watchdog immediately upon receiving RTC credentials!
     this.armFirstFrameWatchdog();
     this.emitState();
@@ -549,7 +747,12 @@ export class ViduRtcPlayer {
       return;
     }
 
-    // TRTC or non-AliRTC path where <video> carries audio too
+    // TRTC can render video with its accompanying track disabled in monitor mode.
+    if (!this.allowRemoteAudio) {
+      v.muted = true;
+      void v.play?.()?.catch(() => {});
+      return;
+    }
     v.muted = false;
     v.volume = 1.0;
     const p = v.play?.();
@@ -579,6 +782,29 @@ export class ViduRtcPlayer {
       this.needsAudioClick = false;
       this.audioPlaybackState = "playing_unmuted";
       this.markFirstFrameIfReady(false);
+    }
+  }
+
+  private handleLiveStreamFreeze(reason: string): void {
+    if (!this.channelActive || !this.firstFrameRendered) return;
+    // Immediately reveal the crisp HD preview canvas underneath so Douyin viewers NEVER see white/black screen!
+    this.firstFrameRendered = false;
+    this.subscribeEpoch += 1;
+    const counts = readElementFrameCounts(this.videoEl);
+    this.baselinePresentedFrames = Math.max(this.presentedFrames, counts.presented);
+    this.baselineRvfcFrames = this.rvfcFrameCount;
+    this.cb.onLog("warn", `🛡 ${reason}`);
+    this.emitState();
+
+    if (this.autoResubscribeAttempts < ViduRtcPlayer.MAX_AUTO_RESUBSCRIBE && this.lastRemoteUid) {
+      const attempt = ++this.autoResubscribeAttempts;
+      const delayMs = attempt === 1 ? 1500 : attempt === 2 ? 4000 : 8000;
+      const seq = this.sessionSeq;
+      this.cb.onLog("info", `🔄 网络抖动自动恢复中（第 ${attempt}/${ViduRtcPlayer.MAX_AUTO_RESUBSCRIBE} 次，${delayMs / 1000}s 后重订）...`);
+      this.scheduleTimer(() => {
+        if (seq !== this.sessionSeq || !this.channelActive || this.firstFrameRendered) return;
+        this.resubscribe();
+      }, delayMs);
     }
   }
 
@@ -645,7 +871,9 @@ export class ViduRtcPlayer {
       }
     }
     if (typeof engine.setDefaultSubscribeAllRemoteAudioStreams === "function") {
-      await engine.setDefaultSubscribeAllRemoteAudioStreams(true);
+      await engine.setDefaultSubscribeAllRemoteAudioStreams(this.allowRemoteAudio);
+    } else if (!this.allowRemoteAudio) {
+      throw new Error("当前 AliRTC SDK 无法关闭远端音频订阅");
     } else {
       this.cb.onLog("warn", "AliRTC SDK 缺少 setDefaultSubscribeAllRemoteAudioStreams");
     }
@@ -717,7 +945,9 @@ export class ViduRtcPlayer {
         this.remoteOnline = true;
         this.remoteOnlineTs = Date.now();
         this.lastRemoteUid = uid;
-        this.audioPlaybackState = this.needsAudioClick ? "blocked_muted" : "playing_unmuted";
+        this.audioPlaybackState = this.allowRemoteAudio
+          ? this.needsAudioClick ? "blocked_muted" : "playing_unmuted"
+          : "idle";
         this.cb.onLog("info", `✓ 微度数字人推流端已上线 (uid=${uid})，等待清晰画面渲染...`);
         this.emitState();
         bindRemoteCamera(uid, true);
@@ -728,8 +958,16 @@ export class ViduRtcPlayer {
           }
         }, 1200);
       });
+      engine.on("audioSubscribeStateChanged", (uid: string, _oldState: number, newState: number) => {
+        if (mySeq !== this.sessionSeq || this.engine !== engine) return;
+        if (newState === 3) {
+          void this.routeArtcAudio(uid);
+        } else if (newState === 0 || newState === 1) {
+          this.releaseArtcAudio(uid);
+        }
+      });
       engine.on("remoteAudioAutoPlayFail", (uid: string) => {
-        if (mySeq !== this.sessionSeq) return;
+        if (mySeq !== this.sessionSeq || !this.allowRemoteAudio) return;
         this.needsAudioClick = true;
         this.audioPlaybackState = "blocked_muted";
         this.installGlobalAutoUnmute();
@@ -743,6 +981,7 @@ export class ViduRtcPlayer {
       });
       engine.on("remoteUserOffLineNotify", (uid: string) => {
         if (mySeq !== this.sessionSeq) return;
+        this.releaseArtcAudio(uid);
         this.remoteOnline = false;
         this.remoteVideoSubscribed = false;
         this.firstFrameRendered = false;
@@ -765,6 +1004,9 @@ export class ViduRtcPlayer {
           bindRemoteCamera(uid, false);
         } else if (newState === 0 || newState === 1) {
           this.remoteVideoSubscribed = false;
+          if (this.firstFrameRendered) {
+            this.handleLiveStreamFreeze(`AliRTC 视频订阅中断 (${oldState}→${newState})，已保护切回高清底图`);
+          }
         }
         this.cb.onLog("info", `AliRTC 相机视频订阅状态 uid=${uid}: ${oldState}→${newState}`);
         this.emitState();
@@ -788,6 +1030,19 @@ export class ViduRtcPlayer {
       engine.on("bye", (code: number) => {
         if (mySeq !== this.sessionSeq) return;
         this.cb.onLog("warn", `AliRTC bye (code=${code})`);
+        if (this.firstFrameRendered) {
+          this.handleLiveStreamFreeze(`AliRTC 连接断开 (bye=${code})，已保护切回高清底图`);
+        }
+      });
+      engine.on("connectionStateChange", (state: any) => {
+        if (mySeq !== this.sessionSeq) return;
+        const st = String(state?.current || state || "").toUpperCase();
+        if (st.includes("DISCONNECT") || st.includes("FAILED") || st.includes("RECONNECT")) {
+          this.cb.onLog("warn", `AliRTC 网络状态波动: ${st}`);
+          if (this.firstFrameRendered) {
+            this.handleLiveStreamFreeze(`网络状态变化 (${st})，已切回底图防断流白屏`);
+          }
+        }
       });
 
       try {
@@ -915,6 +1170,7 @@ export class ViduRtcPlayer {
       sdkAppId: Number(rtc.appId),
       userId: rtc.userId,
       userSig: rtc.token,
+      ...(this.allowRemoteAudio ? {} : { autoReceiveAudio: false }),
     });
     if (mySeq !== this.sessionSeq) return;
     this.joined = true;
@@ -934,6 +1190,13 @@ export class ViduRtcPlayer {
     if (this.detachGestureUnmute) {
       this.detachGestureUnmute();
       this.detachGestureUnmute = null;
+    }
+    if (this.audioSinkObserver) {
+      this.audioSinkObserver.disconnect();
+      this.audioSinkObserver = null;
+    }
+    for (const uid of new Set([...this.artcAudioRoutes.keys(), ...this.pendingArtcAudio.keys()])) {
+      this.releaseArtcAudio(uid);
     }
     const e = this.engine;
     const k = this.kind;
@@ -965,6 +1228,8 @@ export class ViduRtcPlayer {
     this.firstDecodeCallbackTs = undefined;
     this.firstRealDimTs = undefined;
     this.firstFrameTs = undefined;
+    this.lastFrameAdvanceTs = 0;
+    this.autoResubscribeAttempts = 0;
     this.lastRemoteUid = "";
     try {
       if (k === "trtc" && e) {

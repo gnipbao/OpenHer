@@ -30,6 +30,8 @@ export class AudioEngine {
   private playerCompressor: DynamicsCompressorNode | null = null;
   private playerMakeupGain: GainNode | null = null;
   private playerGain: GainNode | null = null;
+  private broadcastDest: MediaStreamAudioDestinationNode | null = null;
+  private outputDeviceId = "";
   private ducked = false;
   private micSource: MediaStreamAudioSourceNode | null = null;
   private silentGain: GainNode | null = null;
@@ -43,6 +45,9 @@ export class AudioEngine {
   async ensurePlayer(): Promise<void> {
     if (!this.ctx) {
       this.ctx = new AudioContext({ latencyHint: "interactive" });
+      if (this.outputDeviceId) {
+        await this.applySinkToContext(this.outputDeviceId);
+      }
     }
     if (this.ctx.state === "suspended") {
       await this.ctx.resume();
@@ -75,6 +80,10 @@ export class AudioEngine {
       }
       this.playerMakeupGain.connect(this.playerGain);
       this.playerGain.connect(this.ctx.destination);
+      if (typeof this.ctx.createMediaStreamDestination === "function") {
+        this.broadcastDest = this.ctx.createMediaStreamDestination();
+        this.playerGain.connect(this.broadcastDest);
+      }
       this.playerNode.port.onmessage = (e) => {
         const msg = e.data;
         if (!msg) return;
@@ -227,6 +236,49 @@ export class AudioEngine {
     });
   }
 
+  private async applySinkToContext(deviceId: string): Promise<{ ok: boolean; unsupported?: boolean; error?: string }> {
+    const anyCtx = this.ctx as (AudioContext & { setSinkId?: (id: string) => Promise<void> }) | null;
+    if (!anyCtx) return { ok: true };
+    if (typeof anyCtx.setSinkId !== "function") {
+      return { ok: false, unsupported: true, error: "当前浏览器不支持 AudioContext.setSinkId（请使用最新版 Chrome/Edge）" };
+    }
+    try {
+      await anyCtx.setSinkId(deviceId || "");
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async setOutputDevice(deviceId: string): Promise<{ ok: boolean; unsupported?: boolean; error?: string }> {
+    this.outputDeviceId = deviceId || "";
+    return this.applySinkToContext(this.outputDeviceId);
+  }
+
+  async playTestBeep(durationMs = 700): Promise<void> {
+    await this.ensurePlayer();
+    if (!this.ctx || !this.playerGain) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const env = this.ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(523.25, now); // C5
+    osc.frequency.setValueAtTime(659.25, now + 0.22); // E5
+    osc.frequency.setValueAtTime(783.99, now + 0.44); // G5
+    env.gain.setValueAtTime(0.001, now);
+    env.gain.linearRampToValueAtTime(0.22, now + 0.03);
+    env.gain.setValueAtTime(0.22, now + durationMs / 1000 - 0.08);
+    env.gain.linearRampToValueAtTime(0.001, now + durationMs / 1000);
+    osc.connect(env);
+    env.connect(this.playerGain);
+    osc.start(now);
+    osc.stop(now + durationMs / 1000 + 0.02);
+  }
+
+  getBroadcastAudioStream(): MediaStream | null {
+    return this.broadcastDest?.stream ?? null;
+  }
+
   clearPlayback(): void {
     this.setDucking(false);
     this.playerNode?.port.postMessage({ type: "clear" });
@@ -235,6 +287,10 @@ export class AudioEngine {
   async dispose(): Promise<void> {
     this.stopMic();
     this.clearPlayback();
+    if (this.broadcastDest) {
+      this.broadcastDest.disconnect();
+      this.broadcastDest = null;
+    }
     if (this.playerGain) {
       this.playerGain.disconnect();
       this.playerGain = null;

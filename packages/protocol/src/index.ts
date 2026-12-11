@@ -7,6 +7,7 @@ export const BIN_TAG = {
   VIDEO_SCREEN: 0x06,
   // Gateway -> Browser (and Avatar Server -> Gateway for 0x20 / 0x21)
   DIRECT_AUDIO_CHUNK: 0x10,
+  VIDU_MONITOR_PCM: 0x11,
   AVATAR_VIDEO_CHUNK: 0x20,
   AVATAR_IDLE_LOOP: 0x21,
   // Gateway -> Avatar Server
@@ -77,6 +78,15 @@ export interface ViduActionQueueState {
   active: ViduActionQueueItem | null;
   queued: ViduActionQueueItem[];
   recent: ViduActionQueueItem[];
+}
+
+export interface StageControlState {
+  fit: "9x16" | "fill";
+  showAiLabel: boolean;
+  showHud: boolean;
+  presenting?: boolean;
+  commandSeq: number;
+  lastCommand?: "hangup" | "resubscribe" | "sync";
 }
 
 export interface LiveRoomStats {
@@ -237,6 +247,7 @@ export type ClientControlMessage =
       avatarId: string;
       enableVideo?: boolean;
       viduConfig?: ViduSessionConfig;
+      viduPcmMonitor?: boolean;
       customAvatarBase64?: string;
     }
   | { type: "session.stop" }
@@ -310,7 +321,9 @@ export type ServerControlMessage =
       viduActions?: ViduActionQueueState;
       liveConfig?: { autoReply: boolean; webhookUrl: string; idleChatterSec?: number };
       liveStats?: LiveRoomStats;
+      stageControl?: StageControlState;
     }
+  | { type: "stage.control"; state: StageControlState }
   | { type: "avatar.status"; info: AvatarServerInfo }
   | { type: "vidu.status"; status: ViduSessionStatus }
   | { type: "vidu.actions"; state: ViduActionQueueState }
