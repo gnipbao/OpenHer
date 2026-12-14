@@ -4,14 +4,14 @@
 
 **开源全双工 AI 数字人工作台与抖音直播平台**
 
-[![Powered by MOSS-Live 1.1](https://img.shields.io/badge/Powered%20by-MOSS--Live%201.1-0ea5e9?style=for-the-badge)](https://platform.moss.cn/docs/models/moss-live-1.1?utm_source=X&utm_medium=Influencer&utm_campaign=MOSS-Live-1.1&utm_term=GeekCatX&utm_content=MOSS-Live-1.1-Github)
-[![Sponsor MOSS](https://img.shields.io/badge/Sponsored%20by-%E6%A8%A1%E6%80%9D%E6%99%BA%E8%83%BD%20MOSS-111827?style=for-the-badge)](https://platform.moss.cn/docs/models/moss-live-1.1?utm_source=X&utm_medium=Influencer&utm_campaign=MOSS-Live-1.1&utm_term=GeekCatX&utm_content=MOSS-Live-1.1-Github)
+[![Powered by MOSS-Live 1.1](https://img.shields.io/badge/Powered%20by-MOSS--Live%201.1-0ea5e9?style=for-the-badge)](https://platform.moss.cn/docs/models/moss-live-1.1?utm_source=github&utm_medium=influencer&utm_campaign=moss-live-1.1&utm_term=geekcatx&utm_content=moss-live-1.1)
+[![Sponsor MOSS](https://img.shields.io/badge/Sponsored%20by-%E6%A8%A1%E6%80%9D%E6%99%BA%E8%83%BD%20MOSS-111827?style=for-the-badge)](https://platform.moss.cn/docs/models/moss-live-1.1?utm_source=github&utm_medium=influencer&utm_campaign=moss-live-1.1&utm_term=geekcatx&utm_content=moss-live-1.1)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e?style=for-the-badge)](./LICENSE)
 [![Agent Skill](https://img.shields.io/badge/Agent%20Skill-openher-8b5cf6?style=for-the-badge)](#开源-agent-skill)
 
 <br />
 
-<a href="https://platform.moss.cn/docs/models/moss-live-1.1?utm_source=X&utm_medium=Influencer&utm_campaign=MOSS-Live-1.1&utm_term=GeekCatX&utm_content=MOSS-Live-1.1-Github" target="_blank" rel="noopener noreferrer">
+<a href="https://platform.moss.cn/docs/models/moss-live-1.1?utm_source=github&utm_medium=influencer&utm_campaign=moss-live-1.1&utm_term=geekcatx&utm_content=moss-live-1.1" target="_blank" rel="noopener noreferrer">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/moss-logo-dark.png" />
     <source media="(prefers-color-scheme: light)" srcset="./docs/assets/moss-logo-light.png" />
@@ -19,7 +19,7 @@
   </picture>
 </a>
 
-<sub>技术合作与核心语音视觉模型支持：<a href="https://platform.moss.cn/docs/models/moss-live-1.1?utm_source=X&utm_medium=Influencer&utm_campaign=MOSS-Live-1.1&utm_term=GeekCatX&utm_content=MOSS-Live-1.1-Github"><b>模思智能 MOSS-Live 1.1</b></a>（全双工实时语音 · 主动视觉 · 14 语种 · 限时免费至 12 月 20 日）</sub>
+<sub>技术合作与核心语音视觉模型支持：<a href="https://platform.moss.cn/docs/models/moss-live-1.1?utm_source=github&utm_medium=influencer&utm_campaign=moss-live-1.1&utm_term=geekcatx&utm_content=moss-live-1.1"><b>模思智能 MOSS-Live 1.1</b></a>（全双工实时语音 · 主动视觉 · 14 语种 · 限时免费至 12 月 20 日）</sub>
 
 <br />
 
@@ -27,7 +27,7 @@
 
 </div>
 
-> 以 **[模思智能 MOSS-Live 1.1](https://platform.moss.cn/docs/models/moss-live-1.1?utm_source=X&utm_medium=Influencer&utm_campaign=MOSS-Live-1.1&utm_term=GeekCatX&utm_content=MOSS-Live-1.1-Github)** 为核心实时语音与视觉大脑，一套代码同时跑通 **「1V1 实时视频陪伴」** 与 **「真实抖音数字人直播间（`/stage` 纯净播控 + `/admin` 独立导播后台 + `BlackHole` 定向声卡 + `dycast` 原生弹幕 + RTMP 推流）」**。
+> 以 **[模思智能 MOSS-Live 1.1](https://platform.moss.cn/docs/models/moss-live-1.1?utm_source=github&utm_medium=influencer&utm_campaign=moss-live-1.1&utm_term=geekcatx&utm_content=moss-live-1.1)** 为核心实时语音与视觉大脑，一套代码同时跑通 **「1V1 实时视频陪伴」** 与 **「真实抖音数字人直播间（`/stage` 纯净播控 + `/admin` 独立导播后台 + `BlackHole` 定向声卡 + `dycast` 原生弹幕 + RTMP 推流）」**。
 
 ---
 
@@ -51,7 +51,7 @@
 
 ## 核心能力：为什么以 MOSS-Live 1.1 为灵魂？
 
-[模思智能 MOSS](https://www.moss.cn) 推出的 **MOSS-Live 1.1** 是面向全双工实时交互的新一代多模态模型（API 平台：[platform.moss.cn](https://platform.moss.cn/app/playground)，文档：[moss-live-1.1](https://platform.moss.cn/docs/models/moss-live-1.1?utm_source=X&utm_medium=Influencer&utm_campaign=MOSS-Live-1.1&utm_term=GeekCatX&utm_content=MOSS-Live-1.1-Github)）：
+[模思智能 MOSS](https://www.moss.cn) 推出的 **MOSS-Live 1.1** 是面向全双工实时交互的新一代多模态模型（API 平台：[platform.moss.cn](https://platform.moss.cn/app/playground)，文档：[moss-live-1.1](https://platform.moss.cn/docs/models/moss-live-1.1?utm_source=github&utm_medium=influencer&utm_campaign=moss-live-1.1&utm_term=geekcatx&utm_content=moss-live-1.1)）：
 
 - **真正全双工（边听边说）**：AI 正在说话时仍持续倾听，能区分「嗯、对」等附和与真正的语义打断；
 - **断点续说 & 精准播放回执**：OpenHer 网关与前端 AudioWorklet 精确回报 `playback.chunk.completed` / `playback.stopped`，让模型知道自己实际播到第几毫秒，被打断后还能自然询问「刚才被你打断了，要不要接着说完？」；
@@ -271,7 +271,7 @@ OpenHer/
   <table>
     <tr>
       <td align="center" width="420" style="padding: 20px;">
-        <a href="https://platform.moss.cn/docs/models/moss-live-1.1?utm_source=X&utm_medium=Influencer&utm_campaign=MOSS-Live-1.1&utm_term=GeekCatX&utm_content=MOSS-Live-1.1-Github" target="_blank" rel="noopener noreferrer">
+        <a href="https://platform.moss.cn/docs/models/moss-live-1.1?utm_source=github&utm_medium=influencer&utm_campaign=moss-live-1.1&utm_term=geekcatx&utm_content=moss-live-1.1" target="_blank" rel="noopener noreferrer">
           <picture>
             <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/moss-logo-dark.png" />
             <source media="(prefers-color-scheme: light)" srcset="./docs/assets/moss-logo-light.png" />
@@ -282,7 +282,7 @@ OpenHer/
         <b>模思智能 MOSS · 核心全双工语音与实时视觉合作方</b>
         <br />
         <sub>
-          <a href="https://platform.moss.cn/docs/models/moss-live-1.1?utm_source=X&utm_medium=Influencer&utm_campaign=MOSS-Live-1.1&utm_term=GeekCatX&utm_content=MOSS-Live-1.1-Github">MOSS-Live 1.1 API 文档</a> ·
+          <a href="https://platform.moss.cn/docs/models/moss-live-1.1?utm_source=github&utm_medium=influencer&utm_campaign=moss-live-1.1&utm_term=geekcatx&utm_content=moss-live-1.1">MOSS-Live 1.1 API 文档</a> ·
           <a href="https://platform.moss.cn/app/playground">在线 Playground</a> ·
           <a href="https://openmoss.ai/blog/cn/moss-live/">官方 12 项基准评测</a>
         </sub>
@@ -293,7 +293,7 @@ OpenHer/
 
 ## 致谢与许可
 
-- 核心实时语音与视觉能力由 **[模思智能 MOSS-Live 1.1](https://platform.moss.cn/docs/models/moss-live-1.1?utm_source=X&utm_medium=Influencer&utm_campaign=MOSS-Live-1.1&utm_term=GeekCatX&utm_content=MOSS-Live-1.1-Github)** 驱动；
+- 核心实时语音与视觉能力由 **[模思智能 MOSS-Live 1.1](https://platform.moss.cn/docs/models/moss-live-1.1?utm_source=github&utm_medium=influencer&utm_campaign=moss-live-1.1&utm_term=geekcatx&utm_content=moss-live-1.1)** 驱动；
 - 1V1 实时人像渲染基于开源模型 [SoulX-FlashHead](https://github.com/Soul-AILab/SoulX-FlashHead)；
 - 直播间弹幕与互动架构灵感参考开源社区项目 [cyber-xiaoya-live](https://github.com/cyber-xiaoya/cyber-xiaoya-live)。
 
